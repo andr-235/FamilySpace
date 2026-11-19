@@ -1,0 +1,30 @@
+# Локальная конфигурация окружения: секреты и значения машины разработчика
+.env
+.env.*
+!.env.example
+
+# Node / pnpm
+node_modules/
+dist/
+dist-ssr/
+coverage/
+*.tsbuildinfo
+pnpm-debug.log*
+
+# Go и локальные артефакты сборки
+bin/
+*.exe
+*.test
+*.out
+*.prof
+
+# Локальные данные, кэш и логи
+*.log
+tmp/
+.cache/
+
+# Редакторы и ОС
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
