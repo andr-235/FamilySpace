@@ -116,9 +116,9 @@ Core API — независимый Go-модуль `backend/core`. Сервис
 
 `/readyz` отвечает 200 только при хотя бы одной интегрированной и пройденной проверке, поэтому поэтапная интеграция выглядит так: этап 3 — 503, проверки `database` и `storage` не интегрированы; этап 4 — 200 только при доступной PostgreSQL, хранилище остаётся `not_integrated`; этап 5 — 200 только при доступных базе и бакете. Решение зафиксировано в `docs/adr/0006-staged-readiness-contract.md`.
 
-Сейчас реализован этап 4.1: Core API создаёт пул `pgxpool` по `CORE_DATABASE_DSN` и проверяет базу запросом `SELECT 1` с ограничением 2 с. Проверка `database` принимает значение `ok` или `failed`, проверка `storage` остаётся `not_integrated`. Пул создаётся без установки соединения, поэтому недоступная или неверно настроенная база не роняет процесс: `/healthz` отвечает 200, `/readyz` и `/v1/status` — 503, а после восстановления PostgreSQL готовность возвращается без перезапуска.
+Сейчас реализован этап 4: Core API создаёт пул `pgxpool` по `CORE_DATABASE_DSN` и проверяет базу запросом `SELECT 1` с ограничением 2 с. Проверка `database` принимает значение `ok` или `failed`, проверка `storage` остаётся `not_integrated`. Пул создаётся без установки соединения, поэтому недоступная или неверно настроенная база не роняет процесс: `/healthz` отвечает 200, `/readyz` и `/v1/status` — 503, а после восстановления PostgreSQL готовность возвращается без перезапуска.
 
-Схему подготавливает one-shot сервис `migrate-core`: он применяет миграции из `backend/core/migrations` под сессионной advisory-блокировкой PostgreSQL и завершается с кодом 0, после чего стартует `core-api` (`service_completed_successfully`). Миграции в образе лежат в `/app/migrations`; каталог доменных таблиц пока не содержит — только служебная baseline-миграция и таблица `goose_db_version`. Подробный раздел о миграциях и интеграционных тестах появится в задаче 4.4.
+Схему подготавливает one-shot сервис `migrate-core`: он применяет миграции из `backend/core/migrations` под сессионной advisory-блокировкой PostgreSQL и завершается с кодом 0, после чего стартует `core-api` (`service_completed_successfully`). Миграции в образе лежат в `/app/migrations`; каталог доменных таблиц пока не содержит — только служебная baseline-миграция и таблица `goose_db_version`. Подробности и команды — в разделе [Миграции PostgreSQL](#миграции-postgresql).
 
 Состояние готовности:
 
@@ -126,6 +126,79 @@ Core API — независимый Go-модуль `backend/core`. Сервис
 | --- | --- | --- |
 | `ok` | `not_integrated` | 200 |
 | `failed` | `not_integrated` | 503 |
+
+### Миграции PostgreSQL
+
+Схему Core API приводит в порядок подкоманда `core migrate`. Подкоманда `serve` миграции не выполняет: схема обновляется отдельным шагом раньше старта сервиса, а не при обработке первого запроса.
+
+| Что | Значение |
+| --- | --- |
+| Библиотека миграций | `github.com/pressly/goose/v3 v3.30.1` как библиотека; отдельного CLI нет |
+| Драйвер PostgreSQL | `github.com/jackc/pgx/v5`; для `database/sql` — `pgx/v5/stdlib` |
+| Каталог миграций в репозитории | `backend/core/migrations` |
+| Каталог миграций в образе | `/app/migrations`; переопределяется флагом `--dir` |
+| Сервис Compose | `migrate-core`: one-shot, `restart: "no"`, портов не публикует |
+| Порядок запуска | `core-api` стартует после `migrate-core: service_completed_successfully` |
+| Учёт применённых версий | таблица `goose_db_version` в базе `familyspace` |
+| Блокировка | сессионная advisory-блокировка PostgreSQL, `--lock-timeout` по умолчанию `30s` |
+
+Поведение:
+
+- Baseline-миграция `00001_baseline.sql` содержит единственный `SELECT 1`: доменных таблиц она не создаёт, а фиксирует версию 1 в стандартной `goose_db_version`. Это нужно потому, что goose с пустым каталогом миграций завершается ошибкой `no migrations found` и служебную таблицу не создаёт.
+- Повторный запуск не применяет ничего заново: в журнале `"applied":0`, состав `goose_db_version` не меняется. Уже применённая миграция не перезаписывается и не редактируется — исправление оформляется новой миграцией.
+- Каждая миграция по умолчанию выполняется в транзакции. Ошибка откатывает изменения этой миграции, запись о её применении не появляется, а в журнале называются версия и файл (`миграция 1 (00001_broken.sql)`). Для файла с `-- +goose NO TRANSACTION` такого автоматического отката нет: последствия нужно устранять явно.
+- Сессионная advisory-блокировка (`pg_try_advisory_lock` с идентификатором goose `4097083626`) удерживается на всей критической секции применения. Поэтому два процесса миграции не могут применять одну версию одновременно: второй ждёт освобождения и после него видит уже применённые версии. Ожидание ограничено `--lock-timeout`; по истечении процесс завершается с кодом 1 и сообщением `не удалось получить блокировку миграций за 30s`. Блокировка снимается при завершении сессии, а при обрыве соединения PostgreSQL освобождает её сам.
+- Ошибки не раскрывают строку подключения и пароль: для отказа соединения выводится `PostgreSQL недоступен`, для неуспешной миграции — версия и имя файла.
+
+Команды выполняются из корня репозитория в PowerShell. Go и PostgreSQL на хост-машине не нужны: всё работает внутри контейнеров.
+
+Запуск PostgreSQL и ожидание готовности:
+
+```powershell
+docker compose up -d postgres
+docker compose ps postgres
+```
+
+Первый запуск миграций (на базе без `goose_db_version` в журнале будет `"applied":1`):
+
+```powershell
+docker compose run --rm migrate-core
+```
+
+Повторный запуск (ожидается `"applied":0` и неизменный состав версий):
+
+```powershell
+docker compose run --rm migrate-core
+```
+
+Обратите внимание: `docker compose run` заменяет команду сервиса целиком. Чтобы передать флаги подкоманде, её нужно указать явно, например `docker compose run --rm migrate-core migrate --lock-timeout 5s`.
+
+Состояние one-shot контейнера и журнал запуска из `docker compose up` (`run` печатает журнал в консоль, а его контейнер удаляется флагом `--rm`):
+
+```powershell
+docker compose ps -a migrate-core
+docker compose logs --no-color migrate-core
+```
+
+Чтение применённых версий:
+
+```powershell
+docker compose exec -T postgres psql --username postgres --dbname familyspace `
+  -c "SELECT id, version_id, is_applied, tstamp FROM goose_db_version ORDER BY id;"
+```
+
+Проверка первого применения без риска для рабочих данных — во временной базе, которая создаётся и удаляется этой же процедурой:
+
+```powershell
+$db = "fs_probe_$(Get-Random -Minimum 100000 -Maximum 999999)"
+$password = (Select-String -Path .env -Pattern '^CORE_DB_PASSWORD=(.*)$').Matches.Groups[1].Value
+docker compose exec -T postgres psql --username postgres --dbname postgres -c "CREATE DATABASE $db OWNER familyspace_core"
+docker compose run --rm -e "CORE_DATABASE_DSN=postgres://familyspace_core:${password}@postgres:5432/${db}?sslmode=disable" migrate-core
+docker compose exec -T postgres psql --username postgres --dbname $db -c "SELECT id, version_id, is_applied FROM goose_db_version ORDER BY id;"
+docker compose exec -T postgres psql --username postgres --dbname postgres -c "DROP DATABASE $db"
+```
+
+Если пароль роли содержит символы с URL-значением (`@`, `:`, `/`, `?`, `#`), в строке подключения его нужно закодировать; пароль в выводе команд не печатается.
 
 ### Сборка образа
 
@@ -174,7 +247,73 @@ docker run --rm -v "${PWD}/backend/core:/src" -w /src golang:1.26.11-trixie@sha2
 docker run --rm -v "${PWD}/backend/core:/src" -w /src golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d go mod verify
 ```
 
-Модульные тесты не обращаются к PostgreSQL и хранилищу: проверка базы описана тестами на недоступный адрес и отменённый контекст. Интеграционные тесты против реальной базы появятся в задаче 4.3. При установленном Go 1.26.11 те же команды выполняются в каталоге `backend/core` напрямую.
+Модульные тесты не обращаются к PostgreSQL и хранилищу: проверка базы описана тестами на недоступный адрес и отменённый контекст. Интеграционные тесты вынесены под build tag `integration` и здесь не запускаются — см. [Интеграционные тесты](#интеграционные-тесты). При установленном Go 1.26.11 те же команды выполняются в каталоге `backend/core` напрямую.
+
+### Интеграционные тесты
+
+Интеграционные тесты лежат в `backend/core/internal/integration` и отделены build tag `integration`. Без тега этот пакет не компилирует ни один тест (`go test ./...` показывает `[no test files]`), поэтому обычная проверка не требует PostgreSQL. С тегом нужна настоящая PostgreSQL 18.7 из Compose: заглушки СУБД нет — миграции и SQL-запросы выполняет реальный сервер.
+
+| Что | Значение |
+| --- | --- |
+| Build tag | `integration` |
+| Файлы | `backend/core/internal/integration/*_integration_test.go`; `doc.go` держит пакет собираемым без тестов |
+| Конфигурация подключения | `CORE_DATABASE_DSN` — единственный источник |
+| База и роль | PostgreSQL 18.7, база `familyspace`, роль `familyspace_core` без прав суперпользователя |
+| Сервис Compose | `core-integration-test`: профиль `test`, обычным `docker compose up` не запускается, портов не публикует |
+| Изоляция данных | уникальная схема `fs_it_<16 hex>` на каждый тест |
+| Заглушки | нет; транспортная недоступность моделируется TCP-релеем, SQL уходит в реальную базу |
+
+Полный набор без установки Go на хост:
+
+```powershell
+docker compose run --rm core-integration-test
+```
+
+Сервис выполняет `go test -tags=integration -count=1 -timeout=3m ./...`. Без тега выполняется обычная команда `go test ./...` из раздела [Модульные тесты](#модульные-тесты): пакет `internal/integration` в ней не участвует. Отдельный интеграционный тест запускается так же, но с явной командой — `docker compose run` заменяет команду сервиса целиком.
+
+```powershell
+docker compose run --rm core-integration-test `
+  go test -tags=integration -count=1 -run 'TestReadinessTracksRealPostgresAvailability' -v ./internal/integration/
+```
+
+Изоляция и очистка: каждый тест создаёт схему `fs_it_<16 hex>`, проверяет её отсутствие до создания, владельца `familyspace_core` и фактический `search_path`. В `t.Cleanup` удаляется только эта схема: имя сверяется с шаблоном и владельцем, экранируется и подтверждается отсутствием после удаления; `CASCADE` нужен из-за serial-последовательности служебной таблицы goose и затрагивает только объекты этой схемы. Снимки объектов `public` и `public.goose_db_version` сравниваются до и после теста. База `familyspace_chat` не используется. После обычного прогона временных схем не остаётся:
+
+```powershell
+docker compose exec -T postgres psql --username postgres --dbname familyspace `
+  -c "SELECT nspname, pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname LIKE 'fs_it_%';"
+```
+
+Ожидаемое поведение при проблемах с базой: отсутствие `CORE_DATABASE_DSN`, недоступный сервер и неверные учётные данные дают **падение теста**, а не пропуск. Сообщение называет роль и базу, пароль и строка подключения заменяются. Если роль не `familyspace_core`, у роли есть права суперпользователя или выбрана другая база, тест тоже падает: иначе проверка изоляции ничего не доказывает.
+
+Что покрыто:
+
+| Группа | Сценарий | Что подтверждается |
+| --- | --- | --- |
+| Миграции | первое применение | `"applied":1`, в схеме только `goose_db_version`, версии 0 и 1, `public` не изменён |
+| Миграции | повторный запуск | `"applied":0`, состав `goose_db_version` идентичен состоянию до запуска |
+| Миграции | параллельный запуск | два независимых запуска пересекаются по времени, маркер создан один раз, версия 1 записана один раз |
+| Миграции | ошибка и откат | `ErrMigrationFailed` с версией и файлом, DDL откатился, осталась только версия 0, секретов в ошибке нет |
+| Readiness | PostgreSQL недоступна | `/readyz` 503 `database: failed`, `/healthz` 200, `/v1/status` 503 |
+| Readiness | PostgreSQL восстановлена | `/readyz` 200 `database: ok` без перезапуска, `/v1/status` 200 |
+| Readiness | повторная недоступность | `/readyz` и `/v1/status` снова 503, `/healthz` остаётся 200 |
+| Изоляция | своя база | подключение к `familyspace`, `SELECT 1` и `current_database()` дают ожидаемый результат |
+| Изоляция | чужая база | подключение к `familyspace_chat` отклонено с SQLSTATE `42501`, у `PUBLIC` нет `CONNECT` |
+
+Недоступность в тестах readiness — реальная транспортная ошибка: пул направлен через TCP-релей в тестовом процессе, релей не формирует ни одного ответа PostgreSQL, а SQL-запросы выполняет настоящая база. Хранилище и функциональность Chat этими тестами не покрываются: они остаются задачами 5.3 и 6.4.
+
+### Диагностика Core API
+
+| Симптом | Безопасное действие |
+| --- | --- |
+| `postgres` не в состоянии `healthy` | `docker compose ps postgres`, затем `docker compose logs --no-color postgres`; поднять сервис `docker compose up -d postgres`. Тома не удалять: обычный `docker compose down` данные сохраняет |
+| Сообщение `не задан обязательный параметр CORE_DATABASE_DSN` | Проверить наличие `.env` и значение `CORE_DB_PASSWORD`; шаблон копируется командой `Copy-Item .env.example .env`. Compose собирает DSN сам |
+| `PostgreSQL недоступен` в журнале миграций, в тестах SQLSTATE `28P01` | Пароль роли не совпадает с созданным при инициализации тома. Вернуть прежнее значение `CORE_DB_PASSWORD` в `.env`; смена пароля роли — отдельное осознанное действие через `psql` |
+| Отказ с SQLSTATE `42501` при подключении к другой базе | Это ожидаемая изоляция, а не дефект: роль сервиса не имеет `CONNECT` к чужой базе |
+| `миграции не применены` с версией и файлом | Сообщение печатает сам `docker compose run`; при запуске через `docker compose up` — `docker compose logs --no-color migrate-core`. Транзакционная миграция уже откатилась; исправление оформляется новой миграцией, применённая не редактируется |
+| `не удалось получить блокировку миграций за 30s` | Другой процесс держит advisory-блокировку. Держателя показывает только чтение: `SELECT l.pid, l.granted, a.usename, a.state FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory';` в базе `familyspace`. Дождаться завершения; сессии не завершать без понимания последствий |
+| Осталась схема `fs_it_*` | Возможна после аварийного завершения теста. Проверить имя и владельца запросом из раздела интеграционных тестов и удалять только схему с владельцем `familyspace_core` и без активных сессий. `public` и рабочую базу не трогать |
+
+Безопасность диагностики: DSN и пароли не печатаются и не коммитятся, `.env` остаётся вне Git. Тома не удаляются ради обычной ошибки — `docker compose down -v` применяется только осознанно. `DROP` выполняется лишь для опознанного объекта, созданного вами, и без `CASCADE` по пользовательской базе. Порты PostgreSQL и хранилища не публикуются, поэтому доступ — только через `docker compose exec` и `docker compose run`. Интеграционные тесты не изменяют `public` и не подключаются к `familyspace_chat`.
 
 ## Версии
 
@@ -187,6 +326,7 @@ docker run --rm -v "${PWD}/backend/core:/src" -w /src golang:1.26.11-trixie@sha2
 | Go (сборка служебных команд) | `golang:1.26.11-trixie` | `sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d` |
 | Go (модули) | `1.26.11` в `tools/go.mod` и `backend/core/go.mod` | — |
 | pgx (PostgreSQL, Core API) | `github.com/jackc/pgx/v5 v5.13.0` | фиксируется в `backend/core/go.sum` |
+| goose (миграции Core API) | `github.com/pressly/goose/v3 v3.30.1` | фиксируется в `backend/core/go.sum` |
 | Runtime Go-сервисов и служебных команд | `gcr.io/distroless/static-debian12:nonroot` | `sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab` |
 
 ## Документация
