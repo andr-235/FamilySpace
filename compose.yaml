@@ -1,0 +1,64 @@
+name: familyspace
+
+services:
+  postgres:
+    image: postgres:18.7@sha256:12060a1464f232e4f8c721538b342687c6f17cead32a389586cd683262b1d848
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:?Не задан POSTGRES_USER. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Не задан POSTGRES_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      CORE_DB_PASSWORD: "${CORE_DB_PASSWORD:?Не задан CORE_DB_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      CHAT_DB_PASSWORD: "${CHAT_DB_PASSWORD:?Не задан CHAT_DB_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    volumes:
+      # PostgreSQL 18 хранит данные в /var/lib/postgresql/18/docker,
+      # поэтому том монтируется в родительский каталог, а не в .../data.
+      - pgdata:/var/lib/postgresql
+      - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --username=$$POSTGRES_USER --dbname=postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  storage:
+    image: chrislusf/seaweedfs:4.54@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
+    entrypoint: ["/bin/sh", "/opt/familyspace/storage-entrypoint.sh"]
+    environment:
+      S3_ACCESS_KEY: "${S3_ACCESS_KEY:?Не задан S3_ACCESS_KEY. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      S3_SECRET_KEY: "${S3_SECRET_KEY:?Не задан S3_SECRET_KEY. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+    volumes:
+      - storagedata:/data
+      - ./deploy/storage/entrypoint.sh:/opt/familyspace/storage-entrypoint.sh:ro
+      - ./deploy/storage/s3.json.tmpl:/opt/familyspace/s3.json.tmpl:ro
+    healthcheck:
+      # S3-порт отвечает 200 на /healthz и 403 на остальные пути без подписи.
+      test: ["CMD-SHELL", "curl --fail --silent --output /dev/null http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  storage-init:
+    build:
+      context: ./tools
+      args:
+        COMMAND: storage-init
+    environment:
+      S3_ENDPOINT: "${S3_ENDPOINT:?Не задан S3_ENDPOINT. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      S3_REGION: "${S3_REGION:?Не задан S3_REGION. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      S3_ACCESS_KEY: "${S3_ACCESS_KEY:?Не задан S3_ACCESS_KEY. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      S3_SECRET_KEY: "${S3_SECRET_KEY:?Не задан S3_SECRET_KEY. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      S3_BUCKET: "${S3_BUCKET:?Не задан S3_BUCKET. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+    depends_on:
+      storage:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  pgdata:
+  storagedata:

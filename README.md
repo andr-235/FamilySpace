@@ -20,13 +20,16 @@
    Copy-Item .env.example .env
    ```
 
-2. Запустить стек из корня репозитория:
+2. Запустить стек из корня репозитория и проверить состояние контейнеров:
 
    ```powershell
-   docker compose up --build -d --wait
+   docker compose up --build -d
+   docker compose ps -a
    ```
 
-3. Открыть приложение: <http://127.0.0.1:8080>.
+   Все сервисы должны быть `running`; контейнеры с healthcheck — `healthy`, one-shot `storage-init` — `exited (0)`.
+
+3. Открыть приложение: <http://127.0.0.1:8080> (адрес начнёт отвечать после подключения gateway на этапе полного стека).
 
 Значения в `.env.example` — демонстрационные (`local-only`). Они предназначены только для локального Docker Compose и не должны переиспользоваться в других средах.
 
@@ -41,6 +44,111 @@ docker compose down
 ### Запуск без `.env`
 
 Обязательные переменные объявлены в Compose как `${VAR:?сообщение}`, поэтому запуск без `.env` завершается ошибкой, которая называет отсутствующую переменную. Решение — создать файл командой `Copy-Item .env.example .env`.
+
+## Инфраструктура
+
+PostgreSQL и S3-совместимое хранилище портов на хост не публикуют. Все команды ниже выполняются из корня репозитория и работают только через сеть Compose.
+
+### PostgreSQL
+
+Подключение суперпользователем к базе Core API:
+
+```powershell
+docker compose exec postgres psql --username postgres --dbname familyspace
+```
+
+Проверка изоляции: роль Core API не должна подключаться к базе Chat (и наоборот).
+
+```powershell
+docker compose exec postgres psql --username familyspace_core --dbname familyspace_chat
+# ожидается: FATAL: permission denied for database "familyspace_chat"
+
+docker compose exec postgres psql --username familyspace_chat --dbname familyspace
+# ожидается: FATAL: permission denied for database "familyspace"
+```
+
+### Хранилище
+
+Проверка доступности бакета (без создания):
+
+```powershell
+docker compose run --rm storage-init --check
+```
+
+Проверка того, что анонимный доступ к бакету запрещён:
+
+```powershell
+docker compose run --rm storage-init --check-anonymous
+```
+
+Инициализация бакета идемпотентна и выполняется сервисом `storage-init` при запуске стека; повторный запуск не удаляет объекты.
+
+### Сброс локальных данных
+
+```powershell
+docker compose down -v
+```
+
+Команда **удаляет тома `pgdata` и `storagedata` вместе с данными**. Применять только когда данные не нужны: следующий запуск создаст пустые базы и хранилище и повторно применит инициализацию. Обычная остановка (`docker compose down` без `-v`) данные сохраняет.
+
+## Core API
+
+Core API — независимый Go-модуль `backend/core`. Сервис слушает внутренний порт `8080`, наружу публикуется только через gateway, а внешний префикс `/api` удаляет сам gateway: прямой запрос `/api/v1/info` к сервису даёт JSON 404.
+
+| Маршрут | Назначение |
+| --- | --- |
+| `GET /healthz` | живость процесса, без внешних зависимостей |
+| `GET /readyz` | готовность: проверки зависимостей |
+| `GET /v1/info` | имя сервиса, версия и коммит сборки |
+| `GET /v1/status` | публичная сводка состояния, 200 или 503 |
+
+Проверки базы и хранилища появятся в задачах 4.1 и 5.2, поэтому сейчас `/readyz` и `/v1/status` отвечают 503 с непройденными проверками `database` и `storage`, а подключение к базе не создаётся. Сервис ещё не добавлен в `compose.yaml`; это делают задачи 4 и 5.
+
+### Сборка образа
+
+```powershell
+docker build --build-arg VERSION=local --build-arg COMMIT=$(git rev-parse --short HEAD) -t familyspace-core:local backend/core
+```
+
+Версия и коммит передаются через `-ldflags` и возвращаются в `GET /v1/info`.
+
+### Запуск и проверка
+
+```powershell
+docker run -d --rm --name familyspace-core-local -p 127.0.0.1:18080:8080 `
+  -e CORE_DATABASE_DSN="postgres://familyspace_core:local-only-core-db-password@127.0.0.1:5432/familyspace?sslmode=disable" `
+  familyspace-core:local
+
+Invoke-RestMethod http://127.0.0.1:18080/healthz
+Invoke-RestMethod http://127.0.0.1:18080/v1/info
+docker exec familyspace-core-local core healthcheck --url http://127.0.0.1:8080/healthz
+docker stop familyspace-core-local
+```
+
+`CORE_DATABASE_DSN` обязателен: без него процесс завершается с ненулевым кодом и сообщением, называющим параметр, но не его значение. Порт `127.0.0.1:18080` публикуется только для этой ручной проверки. В distroless-образе нет `curl`, поэтому HTTP-проверку выполняет сам бинарник подкомандой `healthcheck`.
+
+### Модульные тесты
+
+Go на хост-машине не требуется:
+
+```powershell
+docker run --rm -v "${PWD}/backend/core:/src" -w /src golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d go test ./...
+docker run --rm -v "${PWD}/backend/core:/src" -w /src golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d go vet ./...
+```
+
+Тесты не обращаются к PostgreSQL и хранилищу. При установленном Go 1.26.11 те же команды выполняются в каталоге `backend/core` напрямую.
+
+## Версии
+
+Версии зафиксированы точными тегами и digest; запуск на непроверенной платформе не гарантируется (проверено на Windows/amd64).
+
+| Компонент | Тег | Digest |
+| --- | --- | --- |
+| PostgreSQL | `postgres:18.7` | `sha256:12060a1464f232e4f8c721538b342687c6f17cead32a389586cd683262b1d848` |
+| S3-хранилище | `chrislusf/seaweedfs:4.54` | `sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15` |
+| Go (сборка служебных команд) | `golang:1.26.11-trixie` | `sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d` |
+| Go (модули) | `1.26.11` в `tools/go.mod` и `backend/core/go.mod` | — |
+| Runtime Go-сервисов и служебных команд | `gcr.io/distroless/static-debian12:nonroot` | `sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab` |
 
 ## Документация
 

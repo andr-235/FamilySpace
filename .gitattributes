@@ -1,0 +1,10 @@
+# Нормализация переводов строк.
+#
+# Shell-скрипты выполняются внутри Linux-контейнеров (init-скрипт PostgreSQL,
+# entrypoint хранилища) и не должны содержать CRLF.
+*.sh     text eol=lf
+*.go     text eol=lf
+*.sql    text eol=lf
+Dockerfile    text eol=lf
+*.Dockerfile  text eol=lf
+Caddyfile     text eol=lf
