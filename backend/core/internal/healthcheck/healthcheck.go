@@ -10,7 +10,11 @@ import (
 	"time"
 )
 
-const requestTimeout = 3 * time.Second
+// requestTimeout ограничивает всю HTTP-проверку. Готовность выполняет две
+// последовательные проверки: PostgreSQL с таймаутом 2 с и S3 с таймаутом 3 с,
+// поэтому прежние 3 с обрывали бы запрос раньше штатного отказа зависимостей.
+// Значение меньше timeout healthcheck в compose.yaml (10 с).
+const requestTimeout = 8 * time.Second
 
 // Run требует, чтобы адрес ответил кодом 200 в пределах requestTimeout.
 func Run(ctx context.Context, client *http.Client, url string) error {

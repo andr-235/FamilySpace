@@ -114,3 +114,107 @@ func TestEvaluatePassesProbeContext(t *testing.T) {
 		t.Fatalf("контекст не передан в проверку: %+v", report)
 	}
 }
+
+// TestEvaluateDependencyMatrix проверяет четыре сочетания состояний
+// PostgreSQL и хранилища на контролируемых probe-функциях.
+func TestEvaluateDependencyMatrix(t *testing.T) {
+	t.Parallel()
+
+	databaseErr := errors.New("PostgreSQL недоступен")
+	storageErr := errors.New("хранилище недоступно")
+
+	probe := func(err error) func(context.Context) error {
+		return func(context.Context) error { return err }
+	}
+
+	tests := []struct {
+		name       string
+		database   error
+		storage    error
+		wantStatus string
+		wantStates []string
+	}{
+		{
+			name:       "обе зависимости доступны",
+			wantStatus: StatusOK,
+			wantStates: []string{CheckOK, CheckOK},
+		},
+		{
+			name:       "недоступна только PostgreSQL",
+			database:   databaseErr,
+			wantStatus: StatusDegraded,
+			wantStates: []string{CheckFailed, CheckOK},
+		},
+		{
+			name:       "недоступно только хранилище",
+			storage:    storageErr,
+			wantStatus: StatusDegraded,
+			wantStates: []string{CheckOK, CheckFailed},
+		},
+		{
+			name:       "обе зависимости недоступны",
+			database:   databaseErr,
+			storage:    storageErr,
+			wantStatus: StatusDegraded,
+			wantStates: []string{CheckFailed, CheckFailed},
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			report := NewChecker(
+				Check{Name: "database", Probe: probe(test.database)},
+				Check{Name: "storage", Probe: probe(test.storage)},
+			).Evaluate(context.Background())
+
+			if report.Status != test.wantStatus {
+				t.Fatalf("статус = %q, ожидался %q", report.Status, test.wantStatus)
+			}
+			if len(report.Checks) != 2 {
+				t.Fatalf("получено %d проверок, ожидалось 2", len(report.Checks))
+			}
+			for i, want := range test.wantStates {
+				if report.Checks[i].State != want {
+					t.Fatalf("состояние проверки %q = %q, ожидалось %q", report.Checks[i].Name, report.Checks[i].State, want)
+				}
+			}
+		})
+	}
+}
+
+// TestEvaluateHonoursCancelledContext проверяет, что отмена HTTP-запроса
+// доходит до каждой проверки, а не подменяется успехом или ожиданием.
+func TestEvaluateHonoursCancelledContext(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	observed := 0
+	checker := NewChecker(
+		Check{Name: "database", Probe: func(probeCtx context.Context) error {
+			observed++
+			return probeCtx.Err()
+		}},
+		Check{Name: "storage", Probe: func(probeCtx context.Context) error {
+			observed++
+			return probeCtx.Err()
+		}},
+	)
+
+	report := checker.Evaluate(ctx)
+	if observed != 2 {
+		t.Fatalf("отмена не передана в проверки: вызвано %d из 2", observed)
+	}
+	if report.Status != StatusDegraded {
+		t.Fatalf("статус = %q, ожидался %q", report.Status, StatusDegraded)
+	}
+	for _, check := range report.Checks {
+		if check.State != CheckFailed {
+			t.Fatalf("проверка %q в состоянии %q, ожидалось %q", check.Name, check.State, CheckFailed)
+		}
+	}
+}

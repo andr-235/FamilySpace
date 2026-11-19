@@ -426,6 +426,33 @@ func TestRequestLogRecord(t *testing.T) {
 	}
 }
 
+// TestHealthzDoesNotEvaluateChecks проверяет, что живость процесса не
+// обращается к зависимостям.
+func TestHealthzDoesNotEvaluateChecks(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	checker := health.NewChecker(
+		health.Check{Name: "database", Probe: func(context.Context) error {
+			calls++
+			return nil
+		}},
+		health.Check{Name: "storage", Probe: func(context.Context) error {
+			calls++
+			return nil
+		}},
+	)
+
+	var logs bytes.Buffer
+	recorder := doRequest(newTestHandler(checker, &logs), http.MethodGet, "/healthz", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("/healthz вернул %d, ожидался 200", recorder.Code)
+	}
+	if calls != 0 {
+		t.Fatalf("/healthz вызвал проверки %d раз", calls)
+	}
+}
+
 func TestReadinessFailureIsLogged(t *testing.T) {
 	t.Parallel()
 

@@ -22,6 +22,7 @@ import (
 	"github.com/andr-235/familyspace/core/internal/httpapi"
 	"github.com/andr-235/familyspace/core/internal/migrate"
 	"github.com/andr-235/familyspace/core/internal/server"
+	"github.com/andr-235/familyspace/core/internal/storage"
 )
 
 const (
@@ -62,7 +63,7 @@ func run(args []string) int {
 func runServe() int {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	cfg, err := config.Load(os.Getenv)
+	cfg, storageCfg, err := loadServeConfig(os.Getenv)
 	if err != nil {
 		logger.Error("конфигурация некорректна", "error", err.Error())
 		return 1
@@ -77,19 +78,31 @@ func runServe() int {
 	}
 	defer db.Close()
 
+	// Клиент хранилища тоже создаётся без сетевого вызова: недоступный бакет
+	// переводит готовность в 503, а не завершает процесс.
+	storageClient, err := storage.New(storageCfg)
+	if err != nil {
+		logger.Error("клиент хранилища не создан", "error", err.Error())
+		return 1
+	}
+
 	logger.Info("запуск сервиса",
 		"service", serviceName,
 		"version", version,
 		"commit", commit,
 		"addr", listenAddr,
 		// Журналируются только имена параметров, без значений.
-		"parameters", []string{"CORE_DATABASE_DSN"},
+		"parameters", []string{
+			"CORE_DATABASE_DSN",
+			"S3_ENDPOINT",
+			"S3_REGION",
+			"S3_ACCESS_KEY",
+			"S3_SECRET_KEY",
+			"S3_BUCKET",
+		},
 	)
 
-	checker := health.NewChecker(
-		health.Check{Name: "database", Probe: db.Check},
-		health.Pending("storage"),
-	)
+	checker := newReadinessChecker(db.Check, storageClient.CheckBucket)
 
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Info:    httpapi.Info{Service: serviceName, Version: version, Commit: commit},
@@ -107,6 +120,31 @@ func runServe() int {
 
 	logger.Info("сервис остановлен", "service", serviceName)
 	return 0
+}
+
+// loadServeConfig читает конфигурацию подкоманды serve: базу и хранилище.
+// Миграциям S3-параметры не нужны, поэтому storage.LoadConfig вызывается
+// только здесь и не влияет на подкоманду migrate.
+func loadServeConfig(getenv func(string) string) (config.Config, storage.Config, error) {
+	dbConfig, err := config.Load(getenv)
+	if err != nil {
+		return config.Config{}, storage.Config{}, err
+	}
+	storageConfig, err := storage.LoadConfig(getenv)
+	if err != nil {
+		return config.Config{}, storage.Config{}, err
+	}
+	return dbConfig, storageConfig, nil
+}
+
+// newReadinessChecker собирает общий набор проверок /readyz и /v1/status.
+// Обе проверки реальные и выполняются при каждом запросе в объявленном
+// порядке: сначала database, затем storage.
+func newReadinessChecker(databaseProbe, storageProbe func(context.Context) error) *health.Checker {
+	return health.NewChecker(
+		health.Check{Name: "database", Probe: databaseProbe},
+		health.Check{Name: "storage", Probe: storageProbe},
+	)
 }
 
 // runMigrate применяет миграции схемы до старта сервиса.
