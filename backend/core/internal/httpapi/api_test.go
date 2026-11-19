@@ -62,6 +62,19 @@ func failingStorageChecker() *health.Checker {
 	)
 }
 
+func notIntegratedChecker() *health.Checker {
+	return health.NewChecker(health.Pending("database"), health.Pending("storage"))
+}
+
+// partiallyIntegratedChecker соответствует этапу 4: проверка базы уже есть,
+// проверка хранилища ещё не интегрирована.
+func partiallyIntegratedChecker() *health.Checker {
+	return health.NewChecker(
+		health.Check{Name: "database", Probe: func(context.Context) error { return nil }},
+		health.Pending("storage"),
+	)
+}
+
 func TestRouteMatrix(t *testing.T) {
 	t.Parallel()
 
@@ -91,8 +104,32 @@ func TestRouteMatrix(t *testing.T) {
 			wantStatus: http.StatusOK,
 			verify: func(t *testing.T, body map[string]any) {
 				assertField(t, body, "status", health.StatusOK)
-				assertCheck(t, body, 0, "database", true)
-				assertCheck(t, body, 1, "storage", true)
+				assertCheck(t, body, 0, "database", health.CheckOK)
+				assertCheck(t, body, 1, "storage", health.CheckOK)
+			},
+		},
+		{
+			name:       "проверки не интегрированы",
+			method:     http.MethodGet,
+			path:       "/readyz",
+			checker:    notIntegratedChecker(),
+			wantStatus: http.StatusServiceUnavailable,
+			verify: func(t *testing.T, body map[string]any) {
+				assertField(t, body, "status", health.StatusDegraded)
+				assertCheck(t, body, 0, "database", health.CheckNotIntegrated)
+				assertCheck(t, body, 1, "storage", health.CheckNotIntegrated)
+			},
+		},
+		{
+			name:       "интегрирована только проверка базы",
+			method:     http.MethodGet,
+			path:       "/readyz",
+			checker:    partiallyIntegratedChecker(),
+			wantStatus: http.StatusOK,
+			verify: func(t *testing.T, body map[string]any) {
+				assertField(t, body, "status", health.StatusOK)
+				assertCheck(t, body, 0, "database", health.CheckOK)
+				assertCheck(t, body, 1, "storage", health.CheckNotIntegrated)
 			},
 		},
 		{
@@ -103,7 +140,7 @@ func TestRouteMatrix(t *testing.T) {
 			wantStatus: http.StatusServiceUnavailable,
 			verify: func(t *testing.T, body map[string]any) {
 				assertField(t, body, "status", health.StatusDegraded)
-				assertCheck(t, body, 1, "storage", false)
+				assertCheck(t, body, 1, "storage", health.CheckFailed)
 			},
 		},
 		{
@@ -128,7 +165,7 @@ func TestRouteMatrix(t *testing.T) {
 				assertField(t, body, "service", testService)
 				assertField(t, body, "version", testVersion)
 				assertField(t, body, "status", health.StatusOK)
-				assertCheck(t, body, 0, "database", true)
+				assertCheck(t, body, 0, "database", health.CheckOK)
 			},
 		},
 		{
@@ -139,7 +176,7 @@ func TestRouteMatrix(t *testing.T) {
 			wantStatus: http.StatusServiceUnavailable,
 			verify: func(t *testing.T, body map[string]any) {
 				assertField(t, body, "status", health.StatusDegraded)
-				assertCheck(t, body, 1, "storage", false)
+				assertCheck(t, body, 1, "storage", health.CheckFailed)
 			},
 		},
 		{
@@ -204,6 +241,122 @@ func TestRouteMatrix(t *testing.T) {
 			if test.wantStatus == http.StatusMethodNotAllowed {
 				if allow := recorder.Header().Get("Allow"); allow != http.MethodGet {
 					t.Fatalf("Allow = %q, ожидался %q", allow, http.MethodGet)
+				}
+			}
+		})
+	}
+}
+
+func TestReadinessMatrix(t *testing.T) {
+	t.Parallel()
+
+	probeFor := func(name, state string) health.Check {
+		switch state {
+		case health.CheckOK:
+			return health.Check{Name: name, Probe: func(context.Context) error { return nil }}
+		case health.CheckFailed:
+			return health.Check{Name: name, Probe: func(context.Context) error { return errors.New("зависимость недоступна") }}
+		case health.CheckNotIntegrated:
+			return health.Pending(name)
+		default:
+			t.Fatalf("неизвестное состояние проверки %q", state)
+			return health.Check{}
+		}
+	}
+
+	tests := []struct {
+		name     string
+		database string
+		storage  string
+		wantCode int
+	}{
+		{
+			name:     "обе проверки не интегрированы",
+			database: health.CheckNotIntegrated,
+			storage:  health.CheckNotIntegrated,
+			wantCode: http.StatusServiceUnavailable,
+		},
+		{
+			name:     "база доступна, хранилище не интегрировано",
+			database: health.CheckOK,
+			storage:  health.CheckNotIntegrated,
+			wantCode: http.StatusOK,
+		},
+		{
+			name:     "база недоступна, хранилище не интегрировано",
+			database: health.CheckFailed,
+			storage:  health.CheckNotIntegrated,
+			wantCode: http.StatusServiceUnavailable,
+		},
+		{
+			name:     "обе зависимости доступны",
+			database: health.CheckOK,
+			storage:  health.CheckOK,
+			wantCode: http.StatusOK,
+		},
+		{
+			name:     "хранилище недоступно",
+			database: health.CheckOK,
+			storage:  health.CheckFailed,
+			wantCode: http.StatusServiceUnavailable,
+		},
+		{
+			name:     "база недоступна, хранилище доступно",
+			database: health.CheckFailed,
+			storage:  health.CheckOK,
+			wantCode: http.StatusServiceUnavailable,
+		},
+		{
+			name:     "обе зависимости недоступны",
+			database: health.CheckFailed,
+			storage:  health.CheckFailed,
+			wantCode: http.StatusServiceUnavailable,
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			var logs bytes.Buffer
+			checker := health.NewChecker(
+				probeFor("database", test.database),
+				probeFor("storage", test.storage),
+			)
+			handler := newTestHandler(checker, &logs)
+			wantStatus := health.StatusOK
+			if test.wantCode != http.StatusOK {
+				wantStatus = health.StatusDegraded
+			}
+
+			ready := doRequest(handler, http.MethodGet, "/readyz", nil)
+			if ready.Code != test.wantCode {
+				t.Fatalf("/readyz: код = %d, ожидался %d (%s)", ready.Code, test.wantCode, ready.Body.String())
+			}
+			readyBody := decodeBody(t, ready)
+			assertField(t, readyBody, "status", wantStatus)
+			assertCheck(t, readyBody, 0, "database", test.database)
+			assertCheck(t, readyBody, 1, "storage", test.storage)
+			assertOnlyFields(t, readyBody, "status", "checks")
+
+			status := doRequest(handler, http.MethodGet, "/v1/status", nil)
+			if status.Code != test.wantCode {
+				t.Fatalf("/v1/status: код = %d, ожидался %d (%s)", status.Code, test.wantCode, status.Body.String())
+			}
+			body := decodeBody(t, status)
+			assertField(t, body, "service", testService)
+			assertField(t, body, "version", testVersion)
+			assertField(t, body, "status", wantStatus)
+			assertCheck(t, body, 0, "database", test.database)
+			assertCheck(t, body, 1, "storage", test.storage)
+			assertOnlyFields(t, body, "service", "version", "status", "checks")
+
+			// Публичный ответ не должен раскрывать параметры подключения.
+			text := status.Body.String()
+			for _, secret := range []string{"postgres://", "postgresql://", "password", "CORE_DATABASE_DSN"} {
+				if strings.Contains(text, secret) {
+					t.Fatalf("/v1/status раскрывает %q: %s", secret, text)
 				}
 			}
 		})
@@ -335,7 +488,21 @@ func assertNotField(t *testing.T, body map[string]any, field string) {
 	}
 }
 
-func assertCheck(t *testing.T, body map[string]any, index int, name string, ok bool) {
+func assertOnlyFields(t *testing.T, body map[string]any, allowed ...string) {
+	t.Helper()
+
+	permitted := make(map[string]struct{}, len(allowed))
+	for _, field := range allowed {
+		permitted[field] = struct{}{}
+	}
+	for field := range body {
+		if _, ok := permitted[field]; !ok {
+			t.Fatalf("ответ содержит неописанное поле %q: %v", field, body)
+		}
+	}
+}
+
+func assertCheck(t *testing.T, body map[string]any, index int, name, state string) {
 	t.Helper()
 
 	checks, isSlice := body["checks"].([]any)
@@ -352,7 +519,14 @@ func assertCheck(t *testing.T, body map[string]any, index int, name string, ok b
 	if got, _ := check["name"].(string); got != name {
 		t.Fatalf("проверка %d = %q, ожидалась %q", index, got, name)
 	}
-	if got, _ := check["ok"].(bool); got != ok {
-		t.Fatalf("проверка %q: ok = %v, ожидалось %v", name, got, ok)
+	if got, _ := check["state"].(string); got != state {
+		t.Fatalf("проверка %q: state = %q, ожидалось %q", name, got, state)
+	}
+	for field := range check {
+		switch field {
+		case "name", "state", "detail":
+		default:
+			t.Fatalf("проверка %q содержит неописанное поле %q: %v", name, field, check)
+		}
 	}
 }

@@ -9,7 +9,7 @@ func TestLoad(t *testing.T) {
 	t.Parallel()
 
 	const (
-		validDSN = "postgres://familyspace_core:local-only-core-db-password@postgres:5432/familyspace?sslmode=disable"
+		validDSN = "postgres://familyspace_core:local-only-test-password@postgres:5432/familyspace?sslmode=disable"
 		// secretMarker встречается только в некорректных строках подключения:
 		// ошибка не должна раскрывать значения параметров.
 		secretMarker = "local-only-secret"

@@ -114,13 +114,13 @@ func logFailures(logger *slog.Logger, r *http.Request, report health.Report) {
 	if report.OK() {
 		return
 	}
-	failed := make([]string, 0, len(report.Checks))
+	notReady := make([]string, 0, len(report.Checks))
 	for _, check := range report.Checks {
-		if !check.OK {
-			failed = append(failed, check.Name+": "+check.Detail)
+		if check.State != health.CheckOK {
+			notReady = append(notReady, check.Name+": "+check.State)
 		}
 	}
-	logger.Warn("проверки готовности не пройдены", "path", r.URL.Path, "failed", failed)
+	logger.Warn("проверки готовности не пройдены", "path", r.URL.Path, "failed", notReady)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

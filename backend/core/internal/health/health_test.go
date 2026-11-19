@@ -9,8 +9,8 @@ import (
 func TestEvaluate(t *testing.T) {
 	t.Parallel()
 
-	passing := Check{Name: "database", Probe: func(context.Context) error { return nil }}
-	failing := Check{
+	passingDatabase := Check{Name: "database", Probe: func(context.Context) error { return nil }}
+	failingStorage := Check{
 		Name: "storage",
 		Probe: func(context.Context) error {
 			return errors.New("бакет недоступен")
@@ -18,39 +18,48 @@ func TestEvaluate(t *testing.T) {
 	}
 
 	tests := []struct {
-		name       string
-		checker    *Checker
-		wantStatus string
-		wantOK     bool
-		wantNames  []string
-		wantDetail string
+		name        string
+		checker     *Checker
+		wantStatus  string
+		wantStates  []string
+		wantDetails []string
 	}{
 		{
 			name:       "проверки не объявлены",
 			checker:    NewChecker(),
-			wantStatus: StatusOK,
-			wantOK:     true,
+			wantStatus: StatusDegraded,
 		},
 		{
 			name:       "все проверки пройдены",
-			checker:    NewChecker(passing),
+			checker:    NewChecker(passingDatabase),
 			wantStatus: StatusOK,
-			wantOK:     true,
-			wantNames:  []string{"database"},
+			wantStates: []string{CheckOK},
 		},
 		{
-			name:       "одна проверка не пройдена",
-			checker:    NewChecker(passing, failing),
-			wantStatus: StatusDegraded,
-			wantNames:  []string{"database", "storage"},
-			wantDetail: "бакет недоступен",
+			name:        "одна проверка не пройдена",
+			checker:     NewChecker(passingDatabase, failingStorage),
+			wantStatus:  StatusDegraded,
+			wantStates:  []string{CheckOK, CheckFailed},
+			wantDetails: []string{"", "бакет недоступен"},
 		},
 		{
-			name:       "объявленная проверка без реализации",
-			checker:    NewChecker(Pending("storage")),
+			name:        "проверка не интегрирована",
+			checker:     NewChecker(Pending("storage")),
+			wantStatus:  StatusDegraded,
+			wantStates:  []string{CheckNotIntegrated},
+			wantDetails: []string{"проверка не интегрирована в этой сборке"},
+		},
+		{
+			name:       "часть проверок интегрирована и пройдена",
+			checker:    NewChecker(passingDatabase, Pending("storage")),
+			wantStatus: StatusOK,
+			wantStates: []string{CheckOK, CheckNotIntegrated},
+		},
+		{
+			name:       "интегрированная проверка не пройдена при неинтегрированной соседней",
+			checker:    NewChecker(Check{Name: "database", Probe: func(context.Context) error { return errors.New("нет связи") }}, Pending("storage")),
 			wantStatus: StatusDegraded,
-			wantNames:  []string{"storage"},
-			wantDetail: ErrNotImplemented.Error(),
+			wantStates: []string{CheckFailed, CheckNotIntegrated},
 		},
 	}
 
@@ -64,19 +73,21 @@ func TestEvaluate(t *testing.T) {
 			if report.Status != test.wantStatus {
 				t.Fatalf("статус = %q, ожидался %q", report.Status, test.wantStatus)
 			}
-			if report.OK() != test.wantOK {
-				t.Fatalf("OK() = %v, ожидалось %v", report.OK(), test.wantOK)
+			if report.OK() != (test.wantStatus == StatusOK) {
+				t.Fatalf("OK() = %v при статусе %q", report.OK(), report.Status)
 			}
-			if len(report.Checks) != len(test.wantNames) {
-				t.Fatalf("получено %d проверок, ожидалось %d", len(report.Checks), len(test.wantNames))
+			if len(report.Checks) != len(test.wantStates) {
+				t.Fatalf("получено %d проверок, ожидалось %d", len(report.Checks), len(test.wantStates))
 			}
-			for i, name := range test.wantNames {
-				if report.Checks[i].Name != name {
-					t.Fatalf("проверка %d = %q, ожидалась %q", i, report.Checks[i].Name, name)
+			for i, want := range test.wantStates {
+				if report.Checks[i].State != want {
+					t.Fatalf("состояние проверки %q = %q, ожидалось %q", report.Checks[i].Name, report.Checks[i].State, want)
 				}
 			}
-			if test.wantDetail != "" && report.Checks[len(report.Checks)-1].Detail != test.wantDetail {
-				t.Fatalf("detail = %q, ожидался %q", report.Checks[len(report.Checks)-1].Detail, test.wantDetail)
+			for i, want := range test.wantDetails {
+				if report.Checks[i].Detail != want {
+					t.Fatalf("detail проверки %q = %q, ожидалось %q", report.Checks[i].Name, report.Checks[i].Detail, want)
+				}
 			}
 		})
 	}
