@@ -86,10 +86,18 @@ services:
       - ./backend/core:/src:ro
     environment:
       CORE_DATABASE_DSN: "postgres://familyspace_core:${CORE_DB_PASSWORD:?Не задан CORE_DB_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env}@postgres:5432/familyspace?sslmode=disable"
+      S3_ENDPOINT: "${S3_ENDPOINT:?Не задан S3_ENDPOINT. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      S3_REGION: "${S3_REGION:?Не задан S3_REGION. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      S3_ACCESS_KEY: "${S3_ACCESS_KEY:?Не задан S3_ACCESS_KEY. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      S3_SECRET_KEY: "${S3_SECRET_KEY:?Не задан S3_SECRET_KEY. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      S3_BUCKET: "${S3_BUCKET:?Не задан S3_BUCKET. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
       GOFLAGS: "-mod=readonly"
     depends_on:
       postgres:
         condition: service_healthy
+      # Тестам нужен реально созданный бакет: storage-init ждёт healthy storage.
+      storage-init:
+        condition: service_completed_successfully
     restart: "no"
     command: ["go", "test", "-tags=integration", "-count=1", "-timeout=3m", "./..."]
 
