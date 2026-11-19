@@ -20,14 +20,16 @@
    Copy-Item .env.example .env
    ```
 
-2. Запустить стек из корня репозитория и проверить состояние контейнеров:
+2. Запустить стек из корня репозитория и проверить состояние контейнеров. Версия и коммит образа передаются из Git:
 
    ```powershell
+   $env:CORE_API_VERSION = "local"
+   $env:CORE_API_COMMIT = (git rev-parse --short HEAD)
    docker compose up --build -d
    docker compose ps -a
    ```
 
-   Все сервисы должны быть `running`; контейнеры с healthcheck — `healthy`, one-shot `storage-init` — `exited (0)`.
+   Все сервисы должны быть `running`; контейнеры с healthcheck — `healthy`, one-shot `migrate-core` и `storage-init` — `exited (0)`. Без переменных `CORE_API_VERSION` и `CORE_API_COMMIT` образ собирается со значениями по умолчанию `dev` и `unknown`.
 
 3. Открыть приложение: <http://127.0.0.1:8080> (адрес начнёт отвечать после подключения gateway на этапе полного стека).
 
@@ -114,7 +116,16 @@ Core API — независимый Go-модуль `backend/core`. Сервис
 
 `/readyz` отвечает 200 только при хотя бы одной интегрированной и пройденной проверке, поэтому поэтапная интеграция выглядит так: этап 3 — 503, проверки `database` и `storage` не интегрированы; этап 4 — 200 только при доступной PostgreSQL, хранилище остаётся `not_integrated`; этап 5 — 200 только при доступных базе и бакете. Решение зафиксировано в `docs/adr/0006-staged-readiness-contract.md`.
 
-Сейчас реализован этап 3: подключение к базе не создаётся, `/readyz` и `/v1/status` отвечают 503. Сервис ещё не добавлен в `compose.yaml`; это делают задачи 4 и 5.
+Сейчас реализован этап 4.1: Core API создаёт пул `pgxpool` по `CORE_DATABASE_DSN` и проверяет базу запросом `SELECT 1` с ограничением 2 с. Проверка `database` принимает значение `ok` или `failed`, проверка `storage` остаётся `not_integrated`. Пул создаётся без установки соединения, поэтому недоступная или неверно настроенная база не роняет процесс: `/healthz` отвечает 200, `/readyz` и `/v1/status` — 503, а после восстановления PostgreSQL готовность возвращается без перезапуска.
+
+Схему подготавливает one-shot сервис `migrate-core`: он применяет миграции из `backend/core/migrations` под сессионной advisory-блокировкой PostgreSQL и завершается с кодом 0, после чего стартует `core-api` (`service_completed_successfully`). Миграции в образе лежат в `/app/migrations`; каталог доменных таблиц пока не содержит — только служебная baseline-миграция и таблица `goose_db_version`. Подробный раздел о миграциях и интеграционных тестах появится в задаче 4.4.
+
+Состояние готовности:
+
+| database | storage | `/readyz` |
+| --- | --- | --- |
+| `ok` | `not_integrated` | 200 |
+| `failed` | `not_integrated` | 503 |
 
 ### Сборка образа
 
@@ -126,18 +137,32 @@ docker build --build-arg VERSION=local --build-arg COMMIT=$(git rev-parse --shor
 
 ### Запуск и проверка
 
+PostgreSQL не публикует порт на хост, поэтому контейнер Core API запускается в сети Compose и подключается к базе по имени сервиса:
+
 ```powershell
-docker run -d --rm --name familyspace-core-local -p 127.0.0.1:18080:8080 `
-  -e CORE_DATABASE_DSN="postgres://familyspace_core:local-only-core-db-password@127.0.0.1:5432/familyspace?sslmode=disable" `
+$coreDbPassword = (Select-String -Path .env -Pattern '^CORE_DB_PASSWORD=(.*)$').Matches.Groups[1].Value
+docker run -d --rm --name familyspace-core-local --network familyspace_default -p 127.0.0.1:18080:8080 `
+  -e CORE_DATABASE_DSN="postgres://familyspace_core:${coreDbPassword}@postgres:5432/familyspace?sslmode=disable" `
   familyspace-core:local
 
 Invoke-RestMethod http://127.0.0.1:18080/healthz
-Invoke-RestMethod http://127.0.0.1:18080/v1/info
-docker exec familyspace-core-local core healthcheck --url http://127.0.0.1:8080/healthz
+Invoke-RestMethod http://127.0.0.1:18080/readyz
+Invoke-RestMethod http://127.0.0.1:18080/v1/status
+docker exec familyspace-core-local core healthcheck --url http://127.0.0.1:8080/readyz
+```
+
+При доступной базе `/readyz` отвечает 200 с `database: ok` и `storage: not_integrated`. Проверка отказа и восстановления без перезапуска сервиса:
+
+```powershell
+docker compose stop postgres
+Invoke-WebRequest http://127.0.0.1:18080/readyz -SkipHttpErrorCheck   # 503, database: failed
+Invoke-WebRequest http://127.0.0.1:18080/healthz -SkipHttpErrorCheck  # 200
+docker compose start postgres                                        # дождаться healthy: готовность вернётся без перезапуска Core API
+
 docker stop familyspace-core-local
 ```
 
-`CORE_DATABASE_DSN` обязателен: без него процесс завершается с ненулевым кодом и сообщением, называющим параметр, но не его значение. Порт `127.0.0.1:18080` публикуется только для этой ручной проверки. В distroless-образе нет `curl`, поэтому HTTP-проверку выполняет сам бинарник подкомандой `healthcheck`.
+`CORE_DATABASE_DSN` обязателен: без него процесс завершается с ненулевым кодом и сообщением, называющим параметр, но не его значение. Неверные учётные данные не роняют сервис: готовность не подтверждается, пока подключение не начнёт проходить. Ответы `/readyz` и `/v1/status` и журнал не содержат DSN, пароля и адреса базы. Порт `127.0.0.1:18080` публикуется только для этой ручной проверки. В distroless-образе нет `curl`, поэтому HTTP-проверку выполняет сам бинарник подкомандой `healthcheck`.
 
 ### Модульные тесты
 
@@ -146,9 +171,10 @@ Go на хост-машине не требуется:
 ```powershell
 docker run --rm -v "${PWD}/backend/core:/src" -w /src golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d go test ./...
 docker run --rm -v "${PWD}/backend/core:/src" -w /src golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d go vet ./...
+docker run --rm -v "${PWD}/backend/core:/src" -w /src golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d go mod verify
 ```
 
-Тесты не обращаются к PostgreSQL и хранилищу. При установленном Go 1.26.11 те же команды выполняются в каталоге `backend/core` напрямую.
+Модульные тесты не обращаются к PostgreSQL и хранилищу: проверка базы описана тестами на недоступный адрес и отменённый контекст. Интеграционные тесты против реальной базы появятся в задаче 4.3. При установленном Go 1.26.11 те же команды выполняются в каталоге `backend/core` напрямую.
 
 ## Версии
 
@@ -160,6 +186,7 @@ docker run --rm -v "${PWD}/backend/core:/src" -w /src golang:1.26.11-trixie@sha2
 | S3-хранилище | `chrislusf/seaweedfs:4.54` | `sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15` |
 | Go (сборка служебных команд) | `golang:1.26.11-trixie` | `sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d` |
 | Go (модули) | `1.26.11` в `tools/go.mod` и `backend/core/go.mod` | — |
+| pgx (PostgreSQL, Core API) | `github.com/jackc/pgx/v5 v5.13.0` | фиксируется в `backend/core/go.sum` |
 | Runtime Go-сервисов и служебных команд | `gcr.io/distroless/static-debian12:nonroot` | `sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab` |
 
 ## Документация

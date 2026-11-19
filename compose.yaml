@@ -1,5 +1,14 @@
 name: familyspace
 
+# Один образ Core API для миграций и сервиса: различается только подкоманда.
+x-core-image: &core-image
+  image: familyspace-core:local
+  build:
+    context: ./backend/core
+    args:
+      VERSION: "${CORE_API_VERSION:-dev}"
+      COMMIT: "${CORE_API_COMMIT:-unknown}"
+
 services:
   postgres:
     image: postgres:18.7@sha256:12060a1464f232e4f8c721538b342687c6f17cead32a389586cd683262b1d848
@@ -21,6 +30,36 @@ services:
       retries: 12
       start_period: 20s
     stop_grace_period: 30s
+    restart: unless-stopped
+
+  # One-shot миграции: применяются до старта core-api и завершаются с кодом 0.
+  migrate-core:
+    <<: *core-image
+    command: ["migrate"]
+    environment:
+      CORE_DATABASE_DSN: "postgres://familyspace_core:${CORE_DB_PASSWORD:?Не задан CORE_DB_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env}@postgres:5432/familyspace?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  core-api:
+    <<: *core-image
+    command: ["serve"]
+    environment:
+      CORE_DATABASE_DSN: "postgres://familyspace_core:${CORE_DB_PASSWORD:?Не задан CORE_DB_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env}@postgres:5432/familyspace?sslmode=disable"
+    depends_on:
+      migrate-core:
+        condition: service_completed_successfully
+    # http.Server.Shutdown ограничен 10 с, поэтому grace period больше него.
+    stop_grace_period: 15s
+    healthcheck:
+      # В distroless нет curl: проверку выполняет сам бинарник.
+      test: ["CMD", "/usr/local/bin/core", "healthcheck", "--url", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
     restart: unless-stopped
 
   storage:
