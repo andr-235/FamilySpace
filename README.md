@@ -83,6 +83,14 @@ docker compose run --rm storage-init --check-anonymous
 
 Инициализация бакета идемпотентна и выполняется сервисом `storage-init` при запуске стека; повторный запуск не удаляет объекты.
 
+Конфигурация `s3.json` собирается при старте контейнера из шаблона с JSON-экранированием ключей (`deploy/storage/render-s3-config.sh`). Регрессионные тесты подстановки выполняются в том же образе, что и хранилище:
+
+```powershell
+docker run --rm --entrypoint sh -v "${PWD}/deploy/storage:/opt/familyspace:ro" `
+  chrislusf/seaweedfs:4.54@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15 `
+  /opt/familyspace/render-s3-config-test.sh
+```
+
 ### Сброс локальных данных
 
 ```powershell

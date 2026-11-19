@@ -25,14 +25,13 @@ services:
 
   storage:
     image: chrislusf/seaweedfs:4.54@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
-    entrypoint: ["/bin/sh", "/opt/familyspace/storage-entrypoint.sh"]
+    entrypoint: ["/bin/sh", "/opt/familyspace/entrypoint.sh"]
     environment:
       S3_ACCESS_KEY: "${S3_ACCESS_KEY:?Не задан S3_ACCESS_KEY. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
       S3_SECRET_KEY: "${S3_SECRET_KEY:?Не задан S3_SECRET_KEY. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
     volumes:
       - storagedata:/data
-      - ./deploy/storage/entrypoint.sh:/opt/familyspace/storage-entrypoint.sh:ro
-      - ./deploy/storage/s3.json.tmpl:/opt/familyspace/s3.json.tmpl:ro
+      - ./deploy/storage:/opt/familyspace:ro
     healthcheck:
       # S3-порт отвечает 200 на /healthz и 403 на остальные пути без подписи.
       test: ["CMD-SHELL", "curl --fail --silent --output /dev/null http://127.0.0.1:8333/healthz"]
