@@ -62,6 +62,26 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  # Интеграционные тесты против реальной PostgreSQL. Сервис входит только в
+  # профиль test: обычный `docker compose up` его не запускает. Runtime-образ
+  # Core API не меняется — тестам нужен компилятор Go, которого в distroless нет.
+  # Запуск: docker compose run --rm core-integration-test
+  core-integration-test:
+    profiles: ["test"]
+    image: golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d
+    working_dir: /src
+    volumes:
+      # Каталог модуля монтируется только для чтения: тесты не меняют исходники.
+      - ./backend/core:/src:ro
+    environment:
+      CORE_DATABASE_DSN: "postgres://familyspace_core:${CORE_DB_PASSWORD:?Не задан CORE_DB_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env}@postgres:5432/familyspace?sslmode=disable"
+      GOFLAGS: "-mod=readonly"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    command: ["go", "test", "-tags=integration", "-count=1", "-timeout=3m", "./..."]
+
   storage:
     image: chrislusf/seaweedfs:4.54@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
     entrypoint: ["/bin/sh", "/opt/familyspace/entrypoint.sh"]

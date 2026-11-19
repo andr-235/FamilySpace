@@ -1,0 +1,326 @@
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/andr-235/familyspace/core/internal/migrate"
+)
+
+const migrationLockTimeout = 20 * time.Second
+
+// snapshotPublicVersions снимает состояние production-таблицы версий, если она
+// уже создана сервисом migrate-core.
+func snapshotPublicVersions(t *testing.T, ctx context.Context, conn *pgx.Conn) ([]versionRow, bool) {
+	t.Helper()
+	if !schemaTableExists(t, ctx, conn, "public", "goose_db_version") {
+		return nil, false
+	}
+	return versionRows(t, ctx, conn, "public"), true
+}
+
+// TestMigrationsApplyOnEmptySchema проверяет применение production-миграций к
+// пустому изолированному пространству и фактическое состояние goose_db_version.
+func TestMigrationsApplyOnEmptySchema(t *testing.T) {
+	base := coreDSN(t)
+	schema := newTestSchema(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	conn := connect(t, base)
+	requireCoreRole(t, conn)
+
+	if schemaTableExists(t, ctx, conn, schema.name, "goose_db_version") {
+		t.Fatal("в новой тестовой схеме уже существует goose_db_version")
+	}
+	t.Logf("до миграции: goose_db_version в схеме %s отсутствует", schema.name)
+	publicBefore := publicRelations(t, ctx, conn)
+	publicVersionsBefore, publicHasVersions := snapshotPublicVersions(t, ctx, conn)
+
+	logs := &syncBuffer{}
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+
+	started := time.Now()
+	if err := migrate.Run(ctx, schema.dsn, migrationsDir(t), migrationLockTimeout, logger); err != nil {
+		t.Fatalf("миграции не применились к пустой схеме: %s", sanitized(err, schema.dsn))
+	}
+	t.Logf("baseline-миграция применена за %s", time.Since(started))
+
+	if !schemaTableExists(t, ctx, conn, schema.name, "goose_db_version") {
+		t.Fatal("после миграции в тестовой схеме нет goose_db_version")
+	}
+
+	tables := schemaTables(t, ctx, conn, schema.name)
+	if want := []string{"goose_db_version"}; !reflect.DeepEqual(tables, want) {
+		t.Fatalf("в тестовой схеме таблицы %v, ожидалась только служебная %v", tables, want)
+	}
+
+	versions := versionRows(t, ctx, conn, schema.name)
+	if len(versions) != 2 {
+		t.Fatalf("в goose_db_version %d записей, ожидались baseline и версия 1: %s",
+			len(versions), describeVersions(versions))
+	}
+	if versions[0].VersionID != 0 || !versions[0].IsApplied {
+		t.Fatalf("первая запись не является baseline: %s", describeVersions(versions))
+	}
+	if versions[1].VersionID != 1 || !versions[1].IsApplied {
+		t.Fatalf("версия 1 не отмечена применённой: %s", describeVersions(versions))
+	}
+	t.Logf("после миграции: таблицы %v, goose_db_version: %s", tables, describeVersions(versions))
+
+	if after := publicRelations(t, ctx, conn); !reflect.DeepEqual(publicBefore, after) {
+		t.Fatalf("миграции изменили объекты public: %v → %v", publicBefore, after)
+	}
+	if publicHasVersions {
+		after, _ := snapshotPublicVersions(t, ctx, conn)
+		if !reflect.DeepEqual(publicVersionsBefore, after) {
+			t.Fatalf("миграции изменили public.goose_db_version: %s → %s",
+				describeVersions(publicVersionsBefore), describeVersions(after))
+		}
+	}
+
+	logText := logs.String()
+	if !strings.Contains(logText, `"applied":1`) {
+		t.Fatalf("журнал не подтверждает применение одной миграции: %s", logText)
+	}
+	assertNoSecrets(t, "журнал миграций", logText, schema.dsn)
+}
+
+// TestMigrationsRerunDoNotReapply проверяет идемпотентность: повторный запуск
+// завершается успешно и не меняет ни одной записи служебной таблицы.
+func TestMigrationsRerunDoNotReapply(t *testing.T) {
+	base := coreDSN(t)
+	schema := newTestSchema(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	conn := connect(t, base)
+	requireCoreRole(t, conn)
+
+	if err := migrate.Run(ctx, schema.dsn, migrationsDir(t), migrationLockTimeout, discardLogger()); err != nil {
+		t.Fatalf("подготовительный запуск миграций завершился ошибкой: %s", sanitized(err, schema.dsn))
+	}
+
+	versionsBefore := versionRows(t, ctx, conn, schema.name)
+	tablesBefore := schemaTables(t, ctx, conn, schema.name)
+	relationsBefore := publicRelations(t, ctx, conn)
+	publicVersionsBefore, publicHasVersions := snapshotPublicVersions(t, ctx, conn)
+
+	logs := &syncBuffer{}
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	if err := migrate.Run(ctx, schema.dsn, migrationsDir(t), migrationLockTimeout, logger); err != nil {
+		t.Fatalf("повторный запуск миграций завершился ошибкой: %s", sanitized(err, schema.dsn))
+	}
+
+	versionsAfter := versionRows(t, ctx, conn, schema.name)
+	if !reflect.DeepEqual(versionsBefore, versionsAfter) {
+		t.Fatalf("состав goose_db_version изменился после повторного запуска: %s → %s",
+			describeVersions(versionsBefore), describeVersions(versionsAfter))
+	}
+	if tablesAfter := schemaTables(t, ctx, conn, schema.name); !reflect.DeepEqual(tablesBefore, tablesAfter) {
+		t.Fatalf("состав объектов схемы изменился после повторного запуска: %v → %v", tablesBefore, tablesAfter)
+	}
+	t.Logf("goose_db_version до и после повторного запуска одинакова: %s", describeVersions(versionsAfter))
+	if after := publicRelations(t, ctx, conn); !reflect.DeepEqual(relationsBefore, after) {
+		t.Fatalf("повторный запуск изменил объекты public: %v → %v", relationsBefore, after)
+	}
+	if publicHasVersions {
+		after, _ := snapshotPublicVersions(t, ctx, conn)
+		if !reflect.DeepEqual(publicVersionsBefore, after) {
+			t.Fatalf("повторный запуск изменил public.goose_db_version")
+		}
+	}
+
+	logText := logs.String()
+	if !strings.Contains(logText, `"applied":0`) {
+		t.Fatalf("журнал не подтверждает отсутствие повторно применённых миграций: %s", logText)
+	}
+	assertNoSecrets(t, "журнал повторных миграций", logText, schema.dsn)
+}
+
+// TestConcurrentMigrationsApplyOnce проверяет advisory-блокировку: два
+// независимых запуска одновременно проходят критическую секцию, миграция
+// применяется ровно один раз.
+func TestConcurrentMigrationsApplyOnce(t *testing.T) {
+	base := coreDSN(t)
+	schema := newTestSchema(t)
+
+	dir := writeMigration(t, "00001_concurrent.sql", `-- +goose Up
+CREATE TABLE fs_it_concurrent_marker (id integer PRIMARY KEY);
+SELECT pg_sleep(1);
+INSERT INTO fs_it_concurrent_marker (id) VALUES (1);
+
+-- +goose Down
+DROP TABLE fs_it_concurrent_marker;
+`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	conn := connect(t, base)
+	requireCoreRole(t, conn)
+
+	if schemaTableExists(t, ctx, conn, schema.name, "goose_db_version") {
+		t.Fatal("в новой тестовой схеме уже существует goose_db_version")
+	}
+
+	type runResult struct {
+		err        error
+		startedAt  time.Time
+		finishedAt time.Time
+	}
+
+	results := make([]runResult, 2)
+	gate := make(chan struct{})
+	var wait sync.WaitGroup
+	for index := range results {
+		wait.Add(1)
+		go func(index int) {
+			defer wait.Done()
+			<-gate
+			started := time.Now()
+			err := migrate.Run(ctx, schema.dsn, dir, migrationLockTimeout, discardLogger())
+			results[index] = runResult{err: err, startedAt: started, finishedAt: time.Now()}
+		}(index)
+	}
+	close(gate)
+	wait.Wait()
+
+	for index, result := range results {
+		if result.err != nil {
+			t.Fatalf("параллельный запуск %d завершился ошибкой: %s", index+1, sanitized(result.err, schema.dsn))
+		}
+	}
+
+	overlapStart := later(results[0].startedAt, results[1].startedAt)
+	overlapEnd := earlier(results[0].finishedAt, results[1].finishedAt)
+	if !overlapStart.Before(overlapEnd) {
+		t.Fatalf("запуски миграций не пересекались по времени: %s → %s и %s → %s",
+			results[0].startedAt.Format(time.RFC3339Nano), results[0].finishedAt.Format(time.RFC3339Nano),
+			results[1].startedAt.Format(time.RFC3339Nano), results[1].finishedAt.Format(time.RFC3339Nano))
+	}
+	t.Logf("оба запуска выполнялись одновременно %s", overlapEnd.Sub(overlapStart))
+
+	marker := pgx.Identifier{schema.name, "fs_it_concurrent_marker"}.Sanitize()
+	var markerRows int
+	if err := conn.QueryRow(ctx, "SELECT count(*) FROM "+marker).Scan(&markerRows); err != nil {
+		t.Fatalf("не удалось прочитать %s: %v", marker, err)
+	}
+	if markerRows != 1 {
+		t.Fatalf("тестовая таблица содержит %d записей, ожидалась одна", markerRows)
+	}
+
+	versions := versionRows(t, ctx, conn, schema.name)
+	if len(versions) != 2 {
+		t.Fatalf("в goose_db_version %d записей, ожидались baseline и одна версия 1: %s",
+			len(versions), describeVersions(versions))
+	}
+	appliedVersionOne := 0
+	for _, version := range versions {
+		if version.VersionID == 1 && version.IsApplied {
+			appliedVersionOne++
+		}
+	}
+	if appliedVersionOne != 1 {
+		t.Fatalf("версия 1 записана %d раз: %s", appliedVersionOne, describeVersions(versions))
+	}
+
+	tables := schemaTables(t, ctx, conn, schema.name)
+	want := []string{"fs_it_concurrent_marker", "goose_db_version"}
+	if !reflect.DeepEqual(tables, want) {
+		t.Fatalf("в тестовой схеме таблицы %v, ожидались %v", tables, want)
+	}
+}
+
+// TestFailedMigrationRollsBack проверяет откат неуспешной миграции и отсутствие
+// записи о её применении, а также безопасность текста ошибки.
+func TestFailedMigrationRollsBack(t *testing.T) {
+	base := coreDSN(t)
+	schema := newTestSchema(t)
+
+	dir := writeMigration(t, "00001_broken.sql", `-- +goose Up
+CREATE TABLE fs_it_broken (id integer);
+SELECT 1 / 0;
+
+-- +goose Down
+DROP TABLE fs_it_broken;
+`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	conn := connect(t, base)
+	requireCoreRole(t, conn)
+
+	publicBefore := publicRelations(t, ctx, conn)
+	publicVersionsBefore, publicHasVersions := snapshotPublicVersions(t, ctx, conn)
+
+	logs := &syncBuffer{}
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+
+	err := migrate.Run(ctx, schema.dsn, dir, migrationLockTimeout, logger)
+	if err == nil {
+		t.Fatal("заведомо ошибочная миграция завершилась успешно")
+	}
+	if !errors.Is(err, migrate.ErrMigrationFailed) {
+		t.Fatalf("ошибка не является ErrMigrationFailed: %s", sanitized(err, schema.dsn))
+	}
+	message := err.Error()
+	for _, want := range []string{"миграция 1", "00001_broken.sql"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("ошибка не содержит %q: %s", want, message)
+		}
+	}
+	assertNoSecrets(t, "ошибка неуспешной миграции", message, schema.dsn)
+	assertNoSecrets(t, "журнал неуспешной миграции", logs.String(), schema.dsn)
+
+	versions := versionRows(t, ctx, conn, schema.name)
+	if len(versions) != 1 || versions[0].VersionID != 0 || !versions[0].IsApplied {
+		t.Fatalf("после неуспешной миграции ожидалась только baseline-запись: %s", describeVersions(versions))
+	}
+
+	var brokenExists bool
+	if err := conn.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`,
+		pgx.Identifier{schema.name, "fs_it_broken"}.Sanitize()).Scan(&brokenExists); err != nil {
+		t.Fatalf("не удалось проверить откат таблицы неуспешной миграции: %v", err)
+	}
+	if brokenExists {
+		t.Fatal("таблица неуспешной миграции не откатилась")
+	}
+
+	if after := publicRelations(t, ctx, conn); !reflect.DeepEqual(publicBefore, after) {
+		t.Fatalf("неуспешная миграция изменила объекты public: %v → %v", publicBefore, after)
+	}
+	if publicHasVersions {
+		after, _ := snapshotPublicVersions(t, ctx, conn)
+		if !reflect.DeepEqual(publicVersionsBefore, after) {
+			t.Fatal("неуспешная миграция изменила public.goose_db_version")
+		}
+	}
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func earlier(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}

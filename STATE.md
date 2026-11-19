@@ -1,10 +1,10 @@
 # FamilySpace — текущее состояние
 
-Дата обновления: 2026-11-19.
+Дата обновления: 2026-11-20.
 
 ## Статус
 
-**bootstrap-familyspace в работе: 13/37 задач подтверждено. Этап 3 и задачи 4.1–4.2 приняты владельцем. Задачи 4.3–4.4 не начаты.**
+**bootstrap-familyspace в работе: 13/37 задач подтверждено. Этап 3 и задачи 4.1–4.2 приняты владельцем. Задача 4.3 реализована и проверена, ожидает принятия владельцем; задача 4.4 не начата.**
 
 ## Зафиксировано
 
@@ -13,7 +13,7 @@
 - Активный change — `openspec/changes/bootstrap-familyspace`; `openspec validate --all --strict` проходит.
 - ADR 0001–0005 имеют статус «предложено»; ADR 0006 «Поэтапная интеграция проверок готовности» согласован и имеет статус «принято»; индекс — `docs/adr/README.md`.
 - `.env` игнорируется Git (`git check-ignore` подтверждает), в индексе его нет.
-- В `tasks.md` отмечены задачи 1.1–1.3, 2.1–2.4, 3.1–3.4, 4.1 и 4.2 — 13/37. Задача 1.4 и задачи 4.3–9.4 не закрыты. Перед началом 4.1 было 11/37 задач.
+- В `tasks.md` отмечены задачи 1.1–1.3, 2.1–2.4, 3.1–3.4, 4.1 и 4.2 — 13/37. Задача 1.4 не закрыта; задача 4.3 реализована и проверена, но не отмечена до принятия владельцем; задачи 4.4–9.4 не начаты. Перед началом 4.1 было 11/37 задач.
 
 ### Этап 3 — каркас Core API (принят владельцем 2026-11-19)
 
@@ -47,7 +47,18 @@
 - Readiness после запуска Compose: `/healthz` 200; `/readyz` и `/v1/status` 200, `database: ok`, `storage: not_integrated`; Docker health `healthy`. После `docker compose stop postgres`: `/healthz` 200, `/readyz` и `/v1/status` 503 `degraded` с `database: failed`, контейнер `running`, `restarts=0`, Docker health `unhealthy`. После `docker compose start postgres` и перехода в `healthy`: 200 и Docker health `healthy` без перезапуска Core API (`StartedAt` не изменился).
 - Остановка по SIGTERM — exit 0 с записью об остановке. В журналах `core-api` и `migrate-core` нет пароля, `postgres://` и `CORE_DATABASE_DSN=`; в HTTP-ответах нет строк подключения. `storage-init --check` подтвердил доступность бакета; тома `familyspace_pgdata` и `familyspace_storagedata` сохранены.
 - Проверки: `go test ./...`, `go vet ./...`, `go mod verify`, `gofmt -l .` в закреплённом `golang:1.26.11-trixie`; `docker compose config --quiet`, `openspec validate --all --strict`, `git diff --check` — пройдены. Compose передаёт build args `CORE_API_VERSION` и `CORE_API_COMMIT` в `-ldflags`: при `CORE_API_VERSION=local` и `CORE_API_COMMIT` из `git rev-parse --short HEAD` сборка через Compose вернула в `/v1/info` `{"version":"local","commit":"8085a8b"}`. Без этих переменных остаются значения по умолчанию `dev`/`unknown`; порядок запуска описан в README.
-- Замечания ревью устранены: Compose передаёт фактический коммит из окружения, а design отражает проверенное поведение goose на пустом каталоге миграций. Задача 4.2 отмечена в `tasks.md` и принята владельцем 2026-11-19. Задачи 4.3–4.4 не начаты; интеграционные тесты и полный раздел README о миграциях остаются за ними.
+- Замечания ревью устранены: Compose передаёт фактический коммит из окружения, а design отражает проверенное поведение goose на пустом каталоге миграций. Задача 4.2 отмечена в `tasks.md` и принята владельцем 2026-11-19. На момент принятия 4.2 задачи 4.3–4.4 не были начаты; интеграционные тесты реализованы в 4.3, полный раздел README о миграциях остаётся за 4.4.
+
+### Задача 4.3 — интеграционные тесты против реальной PostgreSQL (проверено 2026-11-20, ожидает принятия владельцем)
+
+- Тесты отделены build tag `integration` и собраны в `backend/core/internal/integration`: `doc.go` (пакет без тестов для обычной сборки), `helpers_integration_test.go`, `migrate_integration_test.go`, `readiness_integration_test.go`, `roles_integration_test.go`. Обычный `go test ./...` интеграционные тесты не запускает и PostgreSQL не требует. Отсутствие `CORE_DATABASE_DSN` — ошибка теста с диагностикой, а не `t.Skip`.
+- Изоляция данных: каждый тест создаёт уникальную схему `fs_it_<16 hex>`, проверяет её отсутствие до создания, владельца `familyspace_core` и фактический `search_path` подключения. `t.Cleanup` удаляет только эту схему через `DROP SCHEMA ... CASCADE` с экранированием `pgx.Identifier` и подтверждает отсутствие схемы после удаления. Объекты `public` (имена, виды, OID) и записи `public.goose_db_version` снимаются до и после и сравниваются. Тесты требуют роль `familyspace_core` без прав суперпользователя и базу `familyspace`: при другом подключении тест падает.
+- Миграции: используется production-каталог `backend/core/migrations` и существующий `internal/migrate.Run` (goose, advisory lock), а не альтернативная реализация. Первый запуск: до миграции `goose_db_version` в тестовой схеме отсутствует; после — только служебная таблица `goose_db_version` и записи `version=0 applied=true`, `version=1 applied=true`; `public` не изменён. Повторный запуск: `applied: 0`, записи таблицы версий (id, version, is_applied, tstamp) полностью совпадают с состоянием до запуска. Конкурентный запуск двух независимых `Run` на временной миграции с `pg_sleep(1)`: интервалы выполнения пересекались 1,02 с, создана ровно одна запись маркера и ровно одна запись версии 1. Ошибочная временная миграция: возвращена `ErrMigrationFailed` с названием миграции 1 и файла, DDL откатился, в `goose_db_version` осталась только версия 0; DSN и пароль в ошибке и журнале отсутствуют.
+- Readiness: на всё тестовое время создаются один `database.DB` и один `httpapi.NewHandler`, HTTP-вызовы идут через `httptest.NewServer`, а `pgxpool` направлен через прозрачный TCP-прокси в тестовом процессе. Прокси передаёт байты настоящей PostgreSQL и не формирует SQL-ответов; при паузе активные соединения разрываются, новые принимаются и сразу закрываются. Измеренные переходы на одном экземпляре: 503 `degraded` (`database: failed`, `storage: not_integrated`) через 1,6 мс → 200 `ok` (`database: ok`) через 5,5 мс после восстановления → 503 через 0,34 мс. `/v1/status` повторяет 503/200 и те же состояния; `/healthz` во всех трёх состояниях 200; после восстановления отдельный SQL-запрос через прокси вернул `current_database()=familyspace`. В телах ответов и журнале нет DSN и пароля.
+- Права PostgreSQL: роль `familyspace_core` подключается к `familyspace`, `SELECT 1` возвращает 1, `current_database()` — `familyspace`. Подключение к `familyspace_chat` отклонено PostgreSQL с SQLSTATE 42501 и сообщением `permission denied for database "familyspace_chat"`; у роли `PUBLIC` нет `CONNECT` на базу Chat. Имя целевой базы подменяется разбором URL, а не конкатенацией.
+- Запуск без Go на хосте: в `compose.yaml` добавлен test-only сервис `core-integration-test` в профиле `test` на закреплённом `golang:1.26.11-trixie`, монтирует `backend/core:/src:ro`, получает существующий DSN роли Core API, ожидает `postgres: service_healthy`, не публикует порты, не получает Docker socket и не имеет `restart`. `docker compose run --rm core-integration-test` выполняет `go test -tags=integration -count=1 -timeout=3m ./...`; обычный `docker compose up` этот сервис не запускает. Отдельный тест запускается через `-run` в том же сервисе.
+- Проверки: в закреплённом `golang:1.26.11-trixie` без PostgreSQL пройдены `go test ./...`, `go vet ./...`, `go mod verify`, `gofmt -l .`; `go vet -tags=integration ./...` — без замечаний. `docker compose run --rm core-integration-test` пройден дважды подряд (весь набор, 1,57–1,59 с после загрузки модулей) и с `-run` для readiness и изоляции ролей. `docker compose config --quiet`, `openspec validate --all --strict` (1 passed), `git diff --check` — пройдены.
+- Безопасность и состояние: после прогонов временных схем `fs_it_%` — 0; `public.goose_db_version` содержит только версии 0 и 1; `postgres` и `storage` — `healthy`, `core-api` — `healthy`, `migrate-core` и `storage-init` — `exited (0)`; тестовый контейнер удалён; тома `familyspace_pgdata` и `familyspace_storagedata` на месте; новых опубликованных портов нет; вывод тестов и журналы сервисов не содержат пароля и `postgres://`. Задача в `tasks.md` не отмечена и в 13/37 не входит до принятия владельцем.
 
 ### Инфраструктура и хранилище (проверено 2026-11-19)
 
@@ -62,13 +73,14 @@
 
 ## Не подтверждено
 
+- Задача 4.3 реализована и проверена, но не принята владельцем: checkbox в `tasks.md` не отмечен, в 13/37 она не входит.
 - Проверка хранилища с реальной зависимостью: `storage` остаётся `not_integrated` до задачи 5.2. До 5.2 хранилище не считается проверенным.
-- Интеграционные тесты против реальной PostgreSQL (build tag `integration`) и раздел README о миграциях — задачи 4.3–4.4.
+- Раздел README о миграциях и интеграционных тестах Core API — задача 4.4.
 - Chat, PWA, gateway, smoke-проверки, продакшен-размещение, HTTPS, резервное копирование и мониторинг.
 
 ## Следующий шаг
 
-**Задача 4.3:** интеграционные тесты против реальной PostgreSQL для миграций, перехода `/readyz` 503→200→503 и изоляции ролей; затем 4.4 — раздел README о миграциях.
+**Ревью и принятие задачи 4.3 владельцем; после принятия — задача 4.4** (раздел README о миграциях и интеграционных тестах Core API).
 
 ## Правило обновления
 
