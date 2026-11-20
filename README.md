@@ -569,21 +569,20 @@ docker @chatCurl --silent --show-error --include http://chat:8080/v1/status # с
 | `PostgreSQL недоступен` в `migrate-chat` | Проверить `docker compose ps postgres` и значение `CHAT_DB_PASSWORD`. Смена пароля роли — отдельное осознанное действие через `psql`, а не способ «починить» запуск |
 | `chat` в состоянии `unhealthy`, `/readyz` 503 `database: failed` | Проверить `postgres`; убедиться, что пароль в `.env` совпадает с созданным при инициализации тома. Контейнер Chat не перезапускать: готовность вернётся сама |
 | `/readyz` 200, но данные «не те» | Chat работает только с `familyspace_chat`; содержимое `familyspace` ему недоступно по правам PostgreSQL. Это ожидаемая изоляция |
-| Прямой `/chat/v1/info` отвечает 404 | Ожидаемо: префикс `/chat` удаляет gateway. До этапа 8 внешнего маршрута нет |
+| Прямой `/chat/v1/info` отвечает 404 | Ожидаемо: префикс `/chat` удаляет gateway. Внешний маршрут — `http://127.0.0.1:8080/chat/v1/info` (в профиле `dev` также через `127.0.0.1:5173`) |
 | Осталась схема `fs_chat_it_*` | Возможна после аварийного завершения теста. Проверить имя и владельца запросом из раздела тестов и удалять только схему с владельцем `familyspace_chat` и без активных сессий. `public` и рабочую базу не трогать |
 
 Правила безопасности: не печатать и не коммитить DSN, пароли и содержимое `.env`; не публиковать вывод `docker compose config` — Compose подставляет в него реальные значения из `.env`; не выполнять `docker compose down -v` ради диагностики; не удалять базы, роли и `goose_db_version`; `DROP` применять только к опознанной схеме, созданной вами. Логи Chat не содержат строк подключения и паролей, а причины отказа в `/v1/status` обезличены.
 
-### Ограничения до появления gateway
+### Ограничения Chat
 
-- Chat доступен только из сети Compose. Порт `8080` на хост не публикуется, внешнего адреса у сервиса нет.
-- Внешний маршрут `/chat/v1/*` появится на этапе 8 вместе с gateway: сейчас прямой запрос с префиксом даёт JSON 404, а HTTP 502 при остановленном Chat через gateway не проверяется.
+- Chat доступен только из сети Compose. Порт `8080` на хост не публикуется: внешний маршрут `/chat/v1/*` идёт через gateway на `127.0.0.1:8080`, в профиле `dev` — также через Vite на `127.0.0.1:5173`.
+- При остановленном Chat gateway отвечает 502 на `/chat/v1/*`, а `/api/v1/*` продолжает работать. Это проверено в задачах 8.1–8.2 и повторено для dev-профиля в 8.3.
 - Функциональности переписки нет: нет доменных таблиц, отправки и чтения сообщений, аутентификации. Служебные эндпоинты — единственный контракт сервиса на этом этапе.
-- Проверки через gateway для Chat перенесены в задачи 8.1–8.2 и не считаются выполненными здесь.
 
 ## Клиент PWA (React + TypeScript)
 
-Клиент FamilySpace — отдельное приложение в `web/` на React 19, TypeScript 7 и Vite 7 с PWA-плагином. Ему не нужны запущенные Core API, Chat и PostgreSQL: проверка типов, линтер, тесты и сборка работают автономно. Образ gateway собран в задаче 8.1, но в Compose ещё не подключён (задачи 8.2–8.3), поэтому клиент запускается dev- или preview-сервером Vite, а реальные ответы `/api/v1/*` и `/chat/v1/*` через общий адрес пока не приходят.
+Клиент FamilySpace — отдельное приложение в `web/` на React 19, TypeScript 7 и Vite 7 с PWA-плагином. Проверка типов, линтер, тесты и сборка работают автономно, без запущенных Core API, Chat и PostgreSQL. Gateway подключён к Compose (задача 8.2), а профиль `dev` (задача 8.3) поднимает Vite-контейнер и проксирует `/api` и `/chat` в gateway, поэтому dev-страница получает реальные ответы сервисов через один origin.
 
 ### Требования
 
@@ -634,7 +633,7 @@ corepack pnpm verify:secrets
 | --- | --- |
 | `typecheck` | `tsc -b` на TypeScript 7.0.2: типы приложения и конфигурации Vite, без запуска backend |
 | `lint` | ESLint 10 и `typescript-eslint` 8.73 на API TypeScript 6 |
-| `test` | Vitest 5 и Testing Library: 75 тестов клиента API, парсера, экрана состояния и PWA |
+| `test` | Vitest 5 и Testing Library: 78 тестов клиента API, парсера, экрана состояния, PWA и dev-прокси |
 | `build` | `tsc -b && vite build`: production-сборка в `web/dist` с манифестом и service worker |
 | `verify:dist` | 48 проверок собранной PWA: манифест, иконки, `sw.js`, precache, denylist, отсутствие API в кэше |
 | `verify:secrets` | поиск значений известных серверных переменных и 17 маркеров конфигурации в `dist/`; значения не печатаются |
@@ -672,6 +671,8 @@ Dev- и preview-серверы в контейнере публикуют пор
 
 ### Dev-режим
 
+Локальный dev-сервер без Docker:
+
 ```powershell
 corepack pnpm dev
 ```
@@ -680,16 +681,50 @@ Vite 7.3.8 отвечает на <http://localhost:5173/> (порт по умо�
 
 - Регистрация service worker в dev-режиме отключена (`devOptions.enabled: false`), а `main.tsx` вызывает `registerSW` только в production-сборке. Манифест в dev-страницу не внедряется, service worker не регистрируется.
 - Клиент запрашивает относительные пути `/api/v1/status` и `/chat/v1/status` на том же origin.
-- Gateway ещё нет, поэтому dev-сервер не проксирует эти пути: на запрос с `Accept: application/json` он отвечает `404`, и экран показывает «Сервис недоступен: HTTP 404». Это не отказ Core API или Chat — их ответы через общий адрес пока недоступны.
-- Постоянный прокси и профиль `dev` в Compose появятся в задаче 8.3; в текущей задаче они не создаются.
+- В этом режиме прокси нет: без серверного флага `FS_DEV_PROXY_TARGET` Vite отвечает на `/api` и `/chat` как на обычные клиентские пути. Для реальных ответов Core API и Chat используйте dev-профиль Compose ниже.
 
-В Docker-сессии из предыдущего раздела dev-сервер запускается с публикацией порта:
+#### Dev-профиль в Docker Compose
+
+Профиль `dev` добавляет к базовому стеку контейнер `web-dev` с Vite. Браузер обращается к Vite, Vite проксирует `/api` и `/chat` в gateway, а gateway удаляет внешние префиксы и вызывает Core API или Chat:
+
+```text
+браузер → 127.0.0.1:5173 (Vite) → gateway:80 (Caddy) → core-api / chat
+```
+
+Запуск из корня репозитория (базовый стек поднимется сам, если ещё не запущен):
+
+```powershell
+docker compose --profile dev up -d --wait
+```
+
+Приложение открывается на <http://127.0.0.1:5173/>. Публикуется только loopback-порт `127.0.0.1:5173`; gateway остаётся на `127.0.0.1:8080`. Vite не удаляет `/api` и `/chat` — это делает Caddy, поэтому пути совпадают с production.
+
+Проверка прокси:
+
+```powershell
+curl.exe -s http://127.0.0.1:5173/api/v1/info
+curl.exe -s http://127.0.0.1:5173/chat/v1/info
+```
+
+Ожидаются JSON-ответы `service=core-api` и `service=chat`. Неизвестный путь под `/api` или `/chat` возвращает JSON 404, а не HTML-оболочку.
+
+Остановка только dev-сервера (backend и gateway продолжают работать):
+
+```powershell
+docker compose stop web-dev
+```
+
+Устройство профиля: закреплённый образ `node:24.22.3-bookworm-slim`, pnpm `12.21.0` через Corepack по `packageManager`, установка `--frozen-lockfile --strict-peer-dependencies`, запуск `vite --host 0.0.0.0 --port 5173 --strictPort`. Исходники `web/` монтируются с хоста, а `node_modules` и кэш Corepack лежат в отдельных томах Compose: Windows-зависимости не смешиваются с Linux-зависимостями контейнера. Изменение frontend-файла применяется по HMR и не пересобирает gateway, Core API или Chat. На Windows bind-mount Docker Desktop не доставляет события inotify, поэтому dev-контейнер включает опрос файлов (`FS_DEV_WATCH_POLLING=1`, интервал 300 мс); локальный `pnpm dev` на хосте остаётся на нативных событиях.
+
+#### Dev-сервер в одноразовой Docker-сессии
+
+Если dev-профиль не нужен, Vite можно запустить в отдельной сессии из предыдущего раздела:
 
 ```sh
 corepack pnpm dev --host 0.0.0.0 --port 5173 --strictPort
 ```
 
-и открывается на хосте по тому же адресу <http://localhost:5173/>.
+и открыть на хосте <http://localhost:5173/>. Прокси в этом режиме нет.
 
 ### Production-сборка и preview
 
@@ -751,7 +786,7 @@ corepack pnpm build
 Remove-Item Env:VITE_CORE_API_PREFIX
 ```
 
-Denylist service worker покрывает только `/api` и `/chat`: custom-префиксы вне этих путей (например, `/test-core/v1`) в офлайне получают HTML-оболочку, а маршрутизация к реальному сервису появится только с gateway. Произвольная маршрутизация без gateway не поддерживается.
+Denylist service worker покрывает только `/api` и `/chat`: custom-префиксы вне этих путей (например, `/test-core/v1`) в офлайне получают HTML-оболочку, а gateway и dev-прокси маршрутизируют только `/api` и `/chat`. Произвольная маршрутизация других префиксов не поддерживается.
 
 ### Диагностика клиента
 
@@ -759,15 +794,15 @@ Denylist service worker покрывает только `/api` и `/chat`: custo
 | --- | --- |
 | Не устанавливаются зависимости | Сверить Node.js 24.22.3, Corepack и pnpm 12.21.0 (`corepack pnpm --version` в `web/`), наличие `pnpm-lock.yaml`; `--frozen-lockfile` не должен требовать обновления lock. Политики pnpm не отключать |
 | Ошибка TypeScript | Проверить согласованную схему: `tsc` 7.0.2 из `@typescript/native` для `typecheck` и `build`, API TypeScript 6 для `typescript-eslint`. Ошибка `typescript-eslint does not support TS 7.0` означает, что пакеты перепутаны местами |
-| API недоступен в dev | Ожидаемо без gateway: Vite отвечает `404` на `/api/v1/*` и `/chat/v1/*`. Не считать это отказом backend |
+| API недоступен в dev | При `corepack pnpm dev` на хосте прокси нет — это ожидаемо. В профиле `dev` проверить `docker compose --profile dev ps web-dev` и `gateway`; `502` относится к остановленному сервису, JSON `404` — к неизвестному пути, а не к Vite |
 | После сборки старая версия UI | Проверить обновление service worker и кэш по процедуре сброса выше; выполнить `build` заново и `verify:dist` |
 | Проблемы PWA | Выполнить `corepack pnpm build`, затем `corepack pnpm verify:dist`: манифест, иконки, `sw.js`, precache |
 | Подозрение на утечку секретов | Выполнить `corepack pnpm build`, затем `corepack pnpm verify:secrets`; при необходимости указать `--env <файл>`. Значения переменных не печатать |
 
 ### Ограничения
 
-- Gateway не подключён к Compose (задачи 8.2–8.3): образ из 8.1 не публикует порт, `/api/v1/*` и `/chat/v1/*` через общий адрес не отвечают, dev- и preview-серверы не заменяют Caddy.
-- Профиль `dev` Compose с проксированием появится в 8.3; постоянный прокси в рамках 7.5 не создаётся.
+- Gateway подключён к Compose (задача 8.2): единственный постоянный внешний адрес — `127.0.0.1:8080`. Профиль `dev` (задача 8.3) добавляет Vite на `127.0.0.1:5173` с проксированием `/api` и `/chat`; Vite preview по-прежнему не заменяет Caddy.
+- В dev-контейнере HMR работает через опрос файлов из-за bind-mount Windows/Docker Desktop; это влияет на CPU, но не пересобирает backend и gateway.
 - Проверка service worker выполнена в headless Chrome 157 на production-сборке; установка PWA на устройство, Lighthouse и проверка на смартфоне не выполнялись.
 - Denylist покрывает только `/api` и `/chat`, поэтому custom-префиксы вне них не защищены от офлайн-подмены оболочкой.
 
@@ -789,7 +824,7 @@ docker build -f deploy/gateway/Dockerfile -t familyspace-gateway:task8-1 .
 docker run --rm -v "${PWD}/deploy/gateway/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 ```
 
-Подключение к Compose — задача 8.2: постоянный сервис, публикация только `127.0.0.1:8080`, healthcheck и зависимость от `healthy` Core API и Chat. Профиль `dev` — задача 8.3. До 8.2 `docker compose up` поднимает стек без gateway.
+Gateway подключён к Compose в задаче 8.2: постоянный сервис, публикация только `127.0.0.1:8080`, healthcheck и зависимость от `healthy` Core API и Chat. Профиль `dev` из задачи 8.3 добавляет Vite на `127.0.0.1:5173`, который проксирует `/api` и `/chat` в тот же gateway без переписывания пути.
 
 ## Версии
 

@@ -149,6 +149,67 @@ services:
     stop_grace_period: 10s
     restart: unless-stopped
 
+  # Dev-сервер Vite: только профиль dev, поэтому обычный `docker compose up`
+  # его не запускает и порт 5173 не публикует. Исходники монтируются с хоста,
+  # зависимости живут в отдельном томе и не смешиваются с Windows node_modules.
+  # Прокси /api и /chat включает серверный флаг FS_DEV_PROXY_TARGET; сам Vite
+  # путь не переписывает — префиксы удаляет Caddy в gateway.
+  web-dev:
+    profiles: ["dev"]
+    image: node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+    working_dir: /app
+    environment:
+      # CI отключает интерактивные вопросы, COREPACK_ENABLE_DOWNLOAD_PROMPT —
+      # запрос на скачивание pnpm. Версию pnpm задаёт packageManager.
+      CI: "1"
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+      # Кэш скачанной pnpm переживает пересоздание контейнера: повторный запуск
+      # не зависит от доступности registry.
+      COREPACK_HOME: "/opt/corepack"
+      # Внутренний адрес gateway видит только dev-сервер, в браузерный код он
+      # не попадает: переменная без префикса VITE_ не подставляется Vite.
+      FS_DEV_PROXY_TARGET: "http://gateway:80"
+      # Windows + Docker Desktop не доставляет события inotify через bind-mount,
+      # поэтому dev-контейнер включает опрос файлов. Хостовый `pnpm dev` его не
+      # получает и работает на нативных событиях.
+      FS_DEV_WATCH_POLLING: "1"
+    volumes:
+      - ./web:/app
+      # Отдельный том перекрывает Windows node_modules: Linux-зависимости
+      # ставятся внутри контейнера и не зависят от хоста.
+      - web_node_modules:/app/node_modules
+      # Скачанная Corepack pnpm не пропадает при пересоздании контейнера.
+      - web_corepack:/opt/corepack
+    command:
+      - sh
+      - -c
+      - >-
+        corepack pnpm install --frozen-lockfile --strict-peer-dependencies &&
+        exec ./node_modules/.bin/vite --host 0.0.0.0 --port 5173 --strictPort
+    ports:
+      # Только loopback: dev-сервер не доступен из локальной сети.
+      - "127.0.0.1:5173:5173"
+    depends_on:
+      # Vite стартует после готовности gateway: прокси сразу видит upstream.
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      # Готовность — ответ самого Vite, а не просто запущенный процесс.
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:5173/').then((response) =>
+          process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      # Первый запуск включает установку зависимостей по lock-файлу.
+      start_period: 120s
+    stop_grace_period: 10s
+    restart: unless-stopped
+
   # Интеграционные тесты против реальной PostgreSQL. Сервис входит только в
   # профиль test: обычный `docker compose up` его не запускает. Runtime-образ
   # Core API не меняется — тестам нужен компилятор Go, которого в distroless нет.
@@ -242,3 +303,7 @@ services:
 volumes:
   pgdata:
   storagedata:
+  # Linux-зависимости dev-сервера: не пересекаются с node_modules хоста.
+  web_node_modules:
+  # Кэш Corepack с зафиксированной версией pnpm.
+  web_corepack:

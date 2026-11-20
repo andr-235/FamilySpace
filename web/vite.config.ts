@@ -2,6 +2,7 @@ import react from '@vitejs/plugin-react'
 import { loadEnv } from 'vite'
 import { defineConfig } from 'vitest/config'
 import { VitePWA } from 'vite-plugin-pwa'
+import { resolveDevProxy } from './devProxy'
 import { pwaOptions } from './pwa.config'
 import { resolvePublicApiPrefixes } from './src/api/publicPrefix'
 
@@ -18,8 +19,24 @@ export default defineConfig(({ mode }) => {
     chat: env.VITE_CHAT_API_PREFIX,
   })
 
+  // Прокси включается только dev-контейнером через серверный флаг. В обычном
+  // `pnpm dev` на хосте без gateway Vite отвечает на /api и /chat как прежде.
+  const proxy = resolveDevProxy(process.env.FS_DEV_PROXY_TARGET)
+
+  // На Windows bind-mount в Docker Desktop не доставляет события inotify, поэтому
+  // HMR без опроса не работает. Флаг задаёт только dev-контейнер; локальный
+  // `pnpm dev` на хосте остаётся на нативных событиях.
+  const watch =
+    process.env.FS_DEV_WATCH_POLLING === '1'
+      ? { usePolling: true, interval: 300 }
+      : undefined
+
   return {
     plugins: [react(), VitePWA(pwaOptions)],
+    server: {
+      proxy,
+      watch,
+    },
     test: {
       environment: 'jsdom',
       include: ['src/**/*.{test,spec}.{ts,tsx}'],
