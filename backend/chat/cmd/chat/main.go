@@ -1,10 +1,12 @@
 // Command chat — Chat FamilySpace.
 //
-// Подкоманда serve запускает HTTP-сервер отдельного сервиса переписки.
+// Подкоманды: serve запускает HTTP-сервер отдельного сервиса переписки,
+// migrate применяет миграции собственной базы Chat до старта сервиса.
 package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,8 +16,10 @@ import (
 	"time"
 
 	"github.com/andr-235/familyspace/chat/internal/config"
+	"github.com/andr-235/familyspace/chat/internal/database"
 	"github.com/andr-235/familyspace/chat/internal/health"
 	"github.com/andr-235/familyspace/chat/internal/httpapi"
+	"github.com/andr-235/familyspace/chat/internal/migrate"
 	"github.com/andr-235/familyspace/chat/internal/server"
 )
 
@@ -44,6 +48,8 @@ func run(args []string, getenv func(string) string, logOutput io.Writer) int {
 	switch args[0] {
 	case "serve":
 		return runServe(getenv, logOutput)
+	case "migrate":
+		return runMigrate(args[1:], getenv, logOutput)
 	default:
 		usage()
 		return 2
@@ -53,11 +59,21 @@ func run(args []string, getenv func(string) string, logOutput io.Writer) int {
 func runServe(getenv func(string) string, logOutput io.Writer) int {
 	logger := slog.New(slog.NewJSONHandler(logOutput, nil))
 
-	// В задаче 6.1 DSN только проверяется: соединение и пул появятся в 6.2.
-	if _, err := config.Load(getenv); err != nil {
+	cfg, err := config.Load(getenv)
+	if err != nil {
 		logger.Error("конфигурация некорректна", "error", err.Error())
 		return 1
 	}
+
+	// Пул создаётся без установки соединения: недоступная база отражается в
+	// готовности, а не в падении процесса. Пул закрывается после остановки
+	// HTTP-сервера.
+	db, err := database.Open(cfg.DatabaseDSN)
+	if err != nil {
+		logger.Error("подключение к базе не настроено", "error", err.Error())
+		return 1
+	}
+	defer db.Close()
 
 	logger.Info("запуск сервиса",
 		"service", serviceName,
@@ -70,7 +86,7 @@ func runServe(getenv func(string) string, logOutput io.Writer) int {
 
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Info:    httpapi.Info{Service: serviceName, Version: version, Commit: commit},
-		Checker: newReadinessChecker(),
+		Checker: newReadinessChecker(db.Check),
 		Logger:  logger,
 	})
 
@@ -86,13 +102,37 @@ func runServe(getenv func(string) string, logOutput io.Writer) int {
 	return 0
 }
 
+// runMigrate применяет миграции собственной базы Chat до старта сервиса.
+func runMigrate(args []string, getenv func(string) string, logOutput io.Writer) int {
+	logger := slog.New(slog.NewJSONHandler(logOutput, nil))
+
+	flags := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	flags.SetOutput(logOutput)
+	dir := flags.String("dir", migrate.DefaultDir, "каталог миграций")
+	lockTimeout := flags.Duration("lock-timeout", migrate.DefaultLockTimeout, "ожидание блокировки миграций")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+
+	cfg, err := config.Load(getenv)
+	if err != nil {
+		logger.Error("конфигурация некорректна", "error", err.Error())
+		return 1
+	}
+
+	if err := migrate.Run(context.Background(), cfg.DatabaseDSN, *dir, *lockTimeout, logger); err != nil {
+		logger.Error("миграции не применены", "error", err.Error())
+		return 1
+	}
+	return 0
+}
+
 // newReadinessChecker собирает общий набор проверок /readyz и /v1/status.
-// Собственная база Chat подключается в задаче 6.2: до неё проверка database
-// объявлена, но не интегрирована, и готовность честно не подтверждается.
-func newReadinessChecker() *health.Checker {
-	return health.NewChecker(health.Pending("database"))
+// Проверка database реальная и выполняется при каждом запросе.
+func newReadinessChecker(databaseProbe func(context.Context) error) *health.Checker {
+	return health.NewChecker(health.Check{Name: "database", Probe: databaseProbe})
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "использование: chat <serve>")
+	fmt.Fprintln(os.Stderr, "использование: chat <serve|migrate> [параметры]")
 }

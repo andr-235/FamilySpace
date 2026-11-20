@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -79,22 +81,129 @@ func TestRunServeRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
-// TestReadinessCheckerWithoutDatabase проверяет текущий контракт 6.1: проверка
-// database объявлена, но не интегрирована, поэтому готовность не подтверждается.
-func TestReadinessCheckerWithoutDatabase(t *testing.T) {
+func TestRunMigrateConfigAndFlags(t *testing.T) {
 	t.Parallel()
 
-	report := newReadinessChecker().Evaluate(context.Background())
+	migrationsDir := t.TempDir()
+	missingDir := filepath.Join(t.TempDir(), "missing")
 
-	if report.Status != health.StatusDegraded {
-		t.Fatalf("статус = %q, ожидался %q", report.Status, health.StatusDegraded)
+	tests := []struct {
+		name     string
+		args     []string
+		env      map[string]string
+		wantCode int
+		wantIn   string
+	}{
+		{
+			name:     "без строки подключения",
+			args:     []string{"migrate", "--dir", migrationsDir},
+			env:      map[string]string{},
+			wantCode: 1,
+			wantIn:   "CHAT_DATABASE_DSN",
+		},
+		{
+			name:     "чужая строка подключения не подходит",
+			args:     []string{"migrate", "--dir", migrationsDir},
+			env:      map[string]string{"CORE_DATABASE_DSN": testDatabaseDSN},
+			wantCode: 1,
+			wantIn:   "CHAT_DATABASE_DSN",
+		},
+		{
+			name:     "недопустимый таймаут блокировки",
+			args:     []string{"migrate", "--dir", migrationsDir, "--lock-timeout", "0s"},
+			env:      map[string]string{"CHAT_DATABASE_DSN": testDatabaseDSN},
+			wantCode: 1,
+			wantIn:   "--lock-timeout",
+		},
+		{
+			name:     "нечисловой таймаут блокировки",
+			args:     []string{"migrate", "--lock-timeout", "soon"},
+			env:      map[string]string{"CHAT_DATABASE_DSN": testDatabaseDSN},
+			wantCode: 2,
+		},
+		{
+			name:     "неизвестный флаг",
+			args:     []string{"migrate", "--unknown"},
+			env:      map[string]string{"CHAT_DATABASE_DSN": testDatabaseDSN},
+			wantCode: 2,
+		},
+		{
+			name:     "отсутствующий каталог миграций",
+			args:     []string{"migrate", "--dir", missingDir},
+			env:      map[string]string{"CHAT_DATABASE_DSN": testDatabaseDSN},
+			wantCode: 1,
+			wantIn:   missingDir,
+		},
 	}
-	if len(report.Checks) != 1 {
-		t.Fatalf("получено %d проверок, ожидалась одна", len(report.Checks))
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			var logs bytes.Buffer
+			code := run(test.args, envGetter(test.env), &logs)
+			if code != test.wantCode {
+				t.Fatalf("код завершения = %d, ожидался %d (%s)", code, test.wantCode, logs.String())
+			}
+			if test.wantIn != "" && !strings.Contains(logText(t, logs.String()), test.wantIn) {
+				t.Fatalf("вывод не содержит %q: %s", test.wantIn, logs.String())
+			}
+			for _, secret := range []string{"local-only-chat-password", "postgres://"} {
+				if strings.Contains(logs.String(), secret) {
+					t.Fatalf("вывод раскрывает %q: %s", secret, logs.String())
+				}
+			}
+		})
 	}
-	check := report.Checks[0]
-	if check.Name != "database" || check.State != health.CheckNotIntegrated {
-		t.Fatalf("проверка = %+v, ожидались database/not_integrated", check)
+}
+
+// TestReadinessCheckerUsesRealProbe проверяет, что производственная сборка
+// использует реальную проверку database и не возвращает not_integrated.
+func TestReadinessCheckerUsesRealProbe(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		probe      func(context.Context) error
+		wantStatus string
+		wantState  string
+	}{
+		{
+			name:       "база доступна",
+			probe:      func(context.Context) error { return nil },
+			wantStatus: health.StatusOK,
+			wantState:  health.CheckOK,
+		},
+		{
+			name:       "база недоступна",
+			probe:      func(context.Context) error { return errors.New("PostgreSQL недоступен") },
+			wantStatus: health.StatusDegraded,
+			wantState:  health.CheckFailed,
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			report := newReadinessChecker(test.probe).Evaluate(context.Background())
+
+			if report.Status != test.wantStatus {
+				t.Fatalf("статус = %q, ожидался %q", report.Status, test.wantStatus)
+			}
+			if len(report.Checks) != 1 {
+				t.Fatalf("получено %d проверок, ожидалась одна", len(report.Checks))
+			}
+			check := report.Checks[0]
+			if check.Name != "database" || check.State != test.wantState {
+				t.Fatalf("проверка = %+v, ожидались database/%s", check, test.wantState)
+			}
+			if check.State == health.CheckNotIntegrated {
+				t.Fatal("производственная проверка осталась not_integrated")
+			}
+		})
 	}
 }
 
@@ -111,4 +220,24 @@ func singleLogRecord(t *testing.T, output string) map[string]any {
 		t.Fatalf("запись журнала не является JSON: %v (%q)", err, lines[0])
 	}
 	return record
+}
+
+// logText объединяет сырой вывод с раскодированными полями JSON-записей: пути
+// внутри JSON экранированы, поэтому проверка по сырому тексту ненадёжна.
+func logText(t *testing.T, output string) string {
+	t.Helper()
+
+	parts := []string{output}
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			continue
+		}
+		for _, field := range []string{"msg", "error"} {
+			if text, _ := record[field].(string); text != "" {
+				parts = append(parts, text)
+			}
+		}
+	}
+	return strings.Join(parts, " ")
 }
