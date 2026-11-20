@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -158,11 +157,13 @@ func requestIDFromRequest(r *http.Request) string {
 	return newRequestID()
 }
 
+// newRequestID возвращает 128 бит из криптографического источника в hex.
+// crypto/rand.Read по документации никогда не возвращает ошибку: при отказе
+// источник завершает программу, поэтому запасной идентификатор по времени
+// недостижим и не нужен.
 func newRequestID() string {
 	buffer := make([]byte, 16)
-	if _, err := rand.Read(buffer); err != nil {
-		return fmt.Sprintf("req-%d", time.Now().UnixNano())
-	}
+	_, _ = rand.Read(buffer)
 	return hex.EncodeToString(buffer)
 }
 
@@ -175,4 +176,10 @@ type statusRecorder struct {
 func (r *statusRecorder) WriteHeader(status int) {
 	r.status = status
 	r.ResponseWriter.WriteHeader(status)
+}
+
+// Unwrap отдаёт исходный ResponseWriter: net/http ищет поддержку Flush,
+// Hijack и сроков записи через Unwrap, когда ResponseWriter обёрнут.
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
 }

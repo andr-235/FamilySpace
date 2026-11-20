@@ -1,7 +1,8 @@
 // Command core — Core API FamilySpace.
 //
-// Подкоманды: serve запускает HTTP-сервер, healthcheck проверяет готовность
-// через HTTP изнутри контейнера, где нет curl или wget.
+// Подкоманды: serve запускает HTTP-сервер, migrate применяет миграции схемы до
+// старта сервиса, healthcheck проверяет готовность через HTTP изнутри
+// контейнера, где нет curl или wget.
 package main
 
 import (

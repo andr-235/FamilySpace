@@ -25,8 +25,8 @@ type Config struct {
 }
 
 // LoadConfig читает параметры через getenv и проверяет их. Все пять
-// переменных обязательны; подключение чтения к запуску сервиса выполняется
-// задачей 5.2 вместе с проверкой готовности.
+// переменных обязательны; доступность бакета проверяет отдельная операция
+// CheckBucket, а не загрузка конфигурации.
 func LoadConfig(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		Endpoint:  strings.TrimSpace(getenv("S3_ENDPOINT")),
