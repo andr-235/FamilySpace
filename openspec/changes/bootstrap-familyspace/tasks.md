@@ -39,7 +39,7 @@
 
 - [x] 6.1 Инициализировать Go-модуль `backend/chat` с конфигурацией, эндпоинтами `/healthz`, `/readyz`, `/v1/info`, `/v1/status`, JSON-404, журналированием и корректным завершением; проверить модульными тестами конфигурацию, матрицу маршрутов, маппинг статусов и отсутствие маршрута `/chat/v1/info` без gateway
 - [x] 6.2 Подключить собственную базу Chat, подкоманду `migrate` и compose-сервис `migrate-chat`; проверить создание служебной таблицы, успешный повторный запуск, отсутствие DSN Core API в конфигурации Chat и отказ роли `familyspace_chat` при подключении к базе Core API
-- [ ] 6.3 Добавить Dockerfile Chat и сервис в compose с healthcheck; проверить, что Chat становится `healthy` и отвечает через `/chat/v1/info`, остановка Chat даёт 502 только на `/chat/v1/*`, а `/api/v1/status` и `/healthz` Core API не меняются
+- [x] 6.3 Добавить Dockerfile Chat и сервис в Compose с healthcheck; проверить, что Chat становится `healthy`, напрямую в сети Compose отвечает 200 на `/v1/info`, `/v1/status`, `/readyz`, `/healthz`, а прямой `/chat/v1/info` возвращает JSON 404; проверить, что остановка Chat не нарушает работу и готовность Core API
 - [ ] 6.4 Написать интеграционный тест готовности и изоляции Chat против реальной базы и дополнить README разделом Chat; проверить тест и документированные команды
 
 ## 7. PWA: React + TypeScript
@@ -52,8 +52,8 @@
 
 ## 8. Gateway и полный стек
 
-- [ ] 8.1 Собрать `deploy/gateway`: многоступенчатый Dockerfile (сборка PWA → Caddy) и Caddyfile с `/api/v1/*` → Core API, `/chat/v1/*` → Chat, удалением префиксов, JSON-404 для остальных путей `/api` и `/chat` и SPA-fallback только вне API; проверить `GET /`, `/api/v1/info`, `/chat/v1/info`, `/api/does-not-exist`, `/chat/does-not-exist`, `/api/healthz`, `/api/readyz` и клиентский маршрут, а также типы ответов JSON/HTML
-- [ ] 8.2 Подключить `gateway` в compose с публикацией только `127.0.0.1:8080`, healthcheck и зависимостью от `healthy` Core API и Chat, задать `stop_grace_period` для сервисов; проверить `docker compose up -d --wait`, отсутствие других опубликованных портов и нулевой код завершения Core API при остановке во время запроса
+- [ ] 8.1 Собрать `deploy/gateway`: многоступенчатый Dockerfile (сборка PWA → Caddy) и Caddyfile с `/api/v1/*` → Core API, `/chat/v1/*` → Chat, удалением префиксов (gateway удаляет `/chat`, поэтому `/chat/v1/info` через gateway возвращает 200 JSON), JSON-404 для остальных путей `/api` и `/chat` и SPA-fallback только вне API; проверить `GET /`, `/api/v1/info`, `/chat/v1/info`, `/api/does-not-exist`, `/chat/does-not-exist`, `/api/healthz`, `/api/readyz` и клиентский маршрут, а также типы ответов JSON/HTML
+- [ ] 8.2 Подключить `gateway` в compose с публикацией только `127.0.0.1:8080`, healthcheck и зависимостью от `healthy` Core API и Chat, задать `stop_grace_period` для сервисов; проверить `docker compose up -d --wait`, отсутствие других опубликованных портов и нулевой код завершения Core API при остановке во время запроса; при остановленном Chat работающий gateway возвращает HTTP 502 на `/chat/v1/*`, а `/api/v1/status` и остальные маршруты Core API продолжают работать
 - [ ] 8.3 Добавить профиль `dev` с Vite-контейнером на `127.0.0.1:5173` и проксированием `/api` и `/chat` на gateway; проверить, что dev-страница получает данные по путям `/api/v1/*` и `/chat/v1/*` и что базовый стек без профиля не меняется
 - [ ] 8.4 Дополнить README полным набором команд (запуск, остановка, логи, сброс, dev-профиль, exec-доступ); проверить каждую команду на стеке
 

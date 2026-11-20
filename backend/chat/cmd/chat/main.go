@@ -1,7 +1,9 @@
 // Command chat — Chat FamilySpace.
 //
 // Подкоманды: serve запускает HTTP-сервер отдельного сервиса переписки,
-// migrate применяет миграции собственной базы Chat до старта сервиса.
+// migrate применяет миграции собственной базы Chat до старта сервиса,
+// healthcheck проверяет готовность через HTTP изнутри контейнера, где нет
+// curl или wget.
 package main
 
 import (
@@ -10,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -18,6 +21,7 @@ import (
 	"github.com/andr-235/familyspace/chat/internal/config"
 	"github.com/andr-235/familyspace/chat/internal/database"
 	"github.com/andr-235/familyspace/chat/internal/health"
+	"github.com/andr-235/familyspace/chat/internal/healthcheck"
 	"github.com/andr-235/familyspace/chat/internal/httpapi"
 	"github.com/andr-235/familyspace/chat/internal/migrate"
 	"github.com/andr-235/familyspace/chat/internal/server"
@@ -50,6 +54,8 @@ func run(args []string, getenv func(string) string, logOutput io.Writer) int {
 		return runServe(getenv, logOutput)
 	case "migrate":
 		return runMigrate(args[1:], getenv, logOutput)
+	case "healthcheck":
+		return runHealthcheck(args[1:], logOutput)
 	default:
 		usage()
 		return 2
@@ -133,6 +139,23 @@ func newReadinessChecker(databaseProbe func(context.Context) error) *health.Chec
 	return health.NewChecker(health.Check{Name: "database", Probe: databaseProbe})
 }
 
+// runHealthcheck проверяет уже работающий HTTP-сервер, поэтому строка
+// подключения к базе не читается: конфигурация сервиса здесь не нужна.
+func runHealthcheck(args []string, logOutput io.Writer) int {
+	flags := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	flags.SetOutput(logOutput)
+	url := flags.String("url", "http://127.0.0.1:8080/readyz", "адрес HTTP-проверки")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+
+	if err := healthcheck.Run(context.Background(), http.DefaultClient, *url); err != nil {
+		fmt.Fprintf(logOutput, "healthcheck: %s\n", err)
+		return 1
+	}
+	return 0
+}
+
 func usage() {
-	fmt.Fprintln(os.Stderr, "использование: chat <serve|migrate> [параметры]")
+	fmt.Fprintln(os.Stderr, "использование: chat <serve|migrate|healthcheck> [параметры]")
 }

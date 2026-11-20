@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -205,6 +208,101 @@ func TestReadinessCheckerUsesRealProbe(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRunHealthcheck проверяет контракт подкоманды: код 0 только при ответе
+// 200, ненулевой код при отказе, недоступном сервере и некорректных
+// аргументах. Строка подключения к базе не требуется: проверяется работающий
+// HTTP-сервер.
+func TestRunHealthcheck(t *testing.T) {
+	t.Parallel()
+
+	t.Run("успешная проверка без CHAT_DATABASE_DSN", func(t *testing.T) {
+		t.Parallel()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		var output bytes.Buffer
+		if code := run([]string{"healthcheck", "--url", server.URL + "/readyz"}, envGetter(nil), &output); code != 0 {
+			t.Fatalf("код завершения = %d, ожидался 0 (%s)", code, output.String())
+		}
+		if output.Len() != 0 {
+			t.Fatalf("успешная проверка что-то вывела: %q", output.String())
+		}
+	})
+
+	t.Run("отказ сервиса", func(t *testing.T) {
+		t.Parallel()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+
+		var output bytes.Buffer
+		if code := run([]string{"healthcheck", "--url", server.URL}, envGetter(nil), &output); code != 1 {
+			t.Fatalf("код завершения = %d, ожидался 1", code)
+		}
+		if !strings.Contains(output.String(), "503") {
+			t.Fatalf("вывод не называет код ответа: %q", output.String())
+		}
+	})
+
+	t.Run("недоступный сервер", func(t *testing.T) {
+		t.Parallel()
+
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("не удалось получить свободный порт: %v", err)
+		}
+		addr := listener.Addr().String()
+		listener.Close()
+
+		var output bytes.Buffer
+		if code := run([]string{"healthcheck", "--url", "http://" + addr + "/readyz"}, envGetter(nil), &output); code != 1 {
+			t.Fatalf("код завершения = %d, ожидался 1", code)
+		}
+	})
+
+	t.Run("некорректные аргументы", func(t *testing.T) {
+		t.Parallel()
+
+		var output bytes.Buffer
+		if code := run([]string{"healthcheck", "--unknown"}, envGetter(nil), &output); code != 2 {
+			t.Fatalf("код завершения = %d, ожидался 2", code)
+		}
+	})
+
+	t.Run("некорректный адрес", func(t *testing.T) {
+		t.Parallel()
+
+		var output bytes.Buffer
+		if code := run([]string{"healthcheck", "--url", "://bad"}, envGetter(nil), &output); code != 1 {
+			t.Fatalf("код завершения = %d, ожидался 1", code)
+		}
+	})
+
+	t.Run("вывод без секретов", func(t *testing.T) {
+		t.Parallel()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+
+		var output bytes.Buffer
+		run([]string{"healthcheck", "--url", server.URL}, envGetter(map[string]string{
+			"CHAT_DATABASE_DSN": testDatabaseDSN,
+		}), &output)
+		for _, secret := range []string{"local-only-chat-password", "postgres://", "CHAT_DATABASE_DSN"} {
+			if strings.Contains(output.String(), secret) {
+				t.Fatalf("вывод раскрывает %q: %s", secret, output.String())
+			}
+		}
+	})
 }
 
 // singleLogRecord проверяет, что вывод состоит ровно из одной JSON-записи.
