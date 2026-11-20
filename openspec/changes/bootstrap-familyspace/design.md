@@ -216,7 +216,7 @@ PostgreSQL по умолчанию выдаёт `CONNECT` роли `PUBLIC`, п�
 
 ### 9. Frontend
 
-Vite + React + TypeScript, pnpm с `packageManager` и `pnpm-lock.yaml`, сборка `tsc --noEmit && vite build`. PWA — `vite-plugin-pwa` (generateSW, autoUpdate), service worker включён только в production-сборке (`devOptions.enabled = false`).
+Vite + React + TypeScript, pnpm с `packageManager`, `pnpm-lock.yaml` и `pnpm-workspace.yaml` (`allowBuilds`), сборка `tsc -b && vite build` (project references: `tsconfig.app.json` для `src`, `tsconfig.node.json` для конфигурации Vite). PWA — `vite-plugin-pwa` (generateSW, autoUpdate), service worker включён только в production-сборке (`devOptions.enabled = false`).
 
 Критично для маршрутизации: `navigateFallback` указывает на `index.html`, а `navigateFallbackDenylist` исключает `/api/` и `/chat/`. Без этого service worker в офлайне отвечал бы HTML-оболочкой на API-запросы, маскируя ошибку.
 
@@ -224,11 +224,24 @@ Vite + React + TypeScript, pnpm с `packageManager` и `pnpm-lock.yaml`, сбо�
 
 В профиле `dev` Vite проксирует `/api` и `/chat` на `gateway:80`, поэтому dev и production используют одинаковую маршрутизацию и удаление префиксов.
 
-Тесты: Vitest + React Testing Library + jsdom; успех, деградация и недоступность; ESLint flat config и `tsc --noEmit`.
+Тесты: Vitest + React Testing Library + jsdom; успех, деградация и недоступность; ESLint flat config и `tsc -b`.
 
 ### 10. Сборка, версии, воспроизводимость
 
-Политика: точные теги базовых образов и точные версии зависимостей; «плавающие» `latest` запрещены. Целевые линии на момент ревью: Go 1.25+, Node 24 LTS, pnpm 10, PostgreSQL 18, Caddy 2, SeaweedFS с фиксированным релизом, React 19, Vite 7, TypeScript 5.x. Точные patch-версии фиксируются при реализации и заносятся в таблицу README; именно они обеспечивают воспроизводимость.
+Политика: точные теги базовых образов и точные версии зависимостей; «плавающие» `latest` запрещены. Целевые линии на момент ревью: Go 1.25+, Node 24 LTS, pnpm 12, PostgreSQL 18, Caddy 2, SeaweedFS с фиксированным релизом, React 19, Vite 7, TypeScript 7.0. Точные patch-версии фиксируются при реализации и заносятся в таблицу README; именно они обеспечивают воспроизводимость.
+
+pnpm 12 изменил политику build-скриптов зависимостей: `strictDepBuilds` по умолчанию `true`, поэтому установка с неотревьюенным `postinstall` завершается ошибкой `ERR_PNPM_IGNORED_BUILDS`, а не предупреждением. Настройки читаются только из `web/pnpm-workspace.yaml`; поле `pnpm` в `package.json` и настройка `onlyBuiltDependencies` в pnpm 12 игнорируются. Поэтому в `web/pnpm-workspace.yaml` явно разрешается сборка `esbuild` (`allowBuilds`), а `pnpm install --frozen-lockfile` остаётся обязательной проверкой. Дополнительно pnpm 12 по умолчанию отклоняет пакеты моложе 24 часов (`minimumReleaseAge`) при проверке lock-файла: версия фиксируется только после того, как её релиз старше суток, а проверенный lock-файл обязан проходить `pnpm install --frozen-lockfile`.
+
+TypeScript 7 используется как основной компилятор: он проверяет типы и собирает проект. Установленная версия `typescript-eslint` 8.73 ещё не поддерживает TypeScript 7 API — она требует совместимый TypeScript JS API 6 и при загрузке с TS 7 завершается ошибкой `typescript-eslint does not support TS 7.0`. Поэтому компилятор и API разделены, и роли пакетов зафиксированы явно:
+
+| Пакет в `web/package.json` | Фактический пакет | Что предоставляет | Кто использует |
+| --- | --- | --- | --- |
+| `@typescript/native` | `npm:typescript@7.0.2` | бинарь `tsc` версии 7.0.2 | `pnpm typecheck` и `pnpm build` |
+| `typescript` | `npm:@typescript/typescript6@6.0.2` | бинарь `tsc6` и JS API TypeScript 6 | `typescript-eslint` при `pnpm lint` |
+
+Следствие, которое нужно помнить: имя `typescript` в зависимостях означает API-пакет, а не основной компилятор. Это официально рекомендованная схема сосуществования 6.0 и 7.0; без неё выбор сводится к одному из двух — проверка типов на TypeScript 7 без линтинга TypeScript или линтинг на TypeScript 6 без компилятора 7. Конфигурации `web/tsconfig*.json` собраны на project references и совместимы с обеими версиями, поэтому проверка типов выполняется командой `tsc -b`, а не `tsc --noEmit`.
+
+Условие упрощения: когда используемая версия `typescript-eslint` начнёт официально поддерживать TypeScript 7, схема двух пакетов пересматривается — `typescript` возвращается к прямому пакету TS 7, алиасы удаляются, после чего `pnpm typecheck`, `pnpm lint`, `pnpm test` и `pnpm build` должны пройти на одной версии.
 
 Go: `go mod download` → `go build` в builder-стадии, `go mod verify`, `-mod=readonly`. Node: `pnpm install --frozen-lockfile`. Compose собирает образы локально, без registry. Образы `migrate-*` переиспользуют те же Dockerfile, что и сервисы, отличаясь командой.
 

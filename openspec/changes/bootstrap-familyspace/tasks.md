@@ -44,7 +44,7 @@
 
 ## 7. PWA: React + TypeScript
 
-- [ ] 7.1 Инициализировать `web` на Vite + React + TypeScript с pnpm, зафиксировать `packageManager`, lock-файл, ESLint и Vitest; проверить `pnpm typecheck`, `pnpm lint` и `pnpm test` на пустом наборе тестов
+- [x] 7.1 Инициализировать `web` на Vite + React + TypeScript с pnpm, зафиксировать `packageManager`, lock-файл, ESLint и Vitest; проверить `pnpm typecheck`, `pnpm lint` и `pnpm test` на пустом наборе тестов
 - [ ] 7.2 Реализовать клиент API с путями `/api/v1` и `/chat/v1` и экран `SystemStatus` с состояниями `loading`, `ok`, `degraded`, `unreachable`; проверить тестами успех, деградацию одного сервиса и полную недоступность
 - [ ] 7.3 Добавить манифест, иконки и service worker через `vite-plugin-pwa` с отключением в dev-режиме и `navigateFallbackDenylist` для `/api/` и `/chat/`; проверить `pnpm build`, наличие манифеста и service worker, отсутствие `/api` и `/chat` в navigation fallback и сетевую ошибку вместо HTML при офлайн-запросе API
 - [ ] 7.4 Проверить отсутствие секретов в собранном клиенте: поиск в `dist/` значений серверных переменных из `.env` не даёт совпадений, а публичная конфигурация меняет базовый префикс без раскрытия серверных параметров

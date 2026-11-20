@@ -596,6 +596,18 @@ docker @chatCurl --silent --show-error --include http://chat:8080/v1/status # с
 | goose (миграции Core API) | `github.com/pressly/goose/v3 v3.30.1` | фиксируется в `backend/core/go.sum` |
 | goose (миграции Chat) | `github.com/pressly/goose/v3 v3.30.1` | фиксируется в `backend/chat/go.sum` |
 | Runtime Go-сервисов и служебных команд | `gcr.io/distroless/static-debian12:nonroot` | `sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab` |
+| Node.js (клиент: установка, проверки, сборка) | `node:24.22.3-bookworm-slim` | `sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54` |
+| pnpm (клиент) | `12.21.0` в `web/package.json` (`packageManager`) | фиксируется в `web/pnpm-lock.yaml` |
+| React и React DOM | `19.3.1` | фиксируется в `web/pnpm-lock.yaml` |
+| Vite | `7.3.8` | фиксируется в `web/pnpm-lock.yaml` |
+| TypeScript (основной компилятор, `tsc`) | `7.0.2` через `@typescript/native` | фиксируется в `web/pnpm-lock.yaml` |
+| TypeScript (временный API для ESLint, `tsc6`) | пакет `@typescript/typescript6` `6.0.2`, компилятор `6.0.3` | фиксируется в `web/pnpm-lock.yaml` |
+| ESLint (клиент) | `10.15.0`; `@eslint/js` `10.0.1`, `typescript-eslint` `8.73.0` | фиксируется в `web/pnpm-lock.yaml` |
+| Vitest | `5.1.1` | фиксируется в `web/pnpm-lock.yaml` |
+| Testing Library | `@testing-library/react` `16.3.3`, `@testing-library/dom` `10.4.2` | фиксируется в `web/pnpm-lock.yaml` |
+| jsdom | `31.0.1` | фиксируется в `web/pnpm-lock.yaml` |
+
+Node.js и pnpm на хост-машине не требуются: клиент устанавливается, проверяется и собирается в контейнере `node:24.22.3-bookworm-slim`, а pnpm запускается через Corepack по `packageManager` из `web/package.json`.
 
 ## Документация
 
