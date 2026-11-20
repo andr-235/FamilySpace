@@ -326,6 +326,22 @@ func TestRequestID(t *testing.T) {
 	}
 }
 
+// TestStatusRecorderUnwrapsForResponseController проверяет, что обёртка не
+// скрывает возможности исходного ResponseWriter: net/http ищет их через Unwrap.
+func TestStatusRecorderUnwrapsForResponseController(t *testing.T) {
+	t.Parallel()
+
+	recorder := httptest.NewRecorder()
+	wrapped := &statusRecorder{ResponseWriter: recorder, status: http.StatusOK}
+
+	if err := http.NewResponseController(wrapped).Flush(); err != nil {
+		t.Fatalf("ResponseController не добрался до ResponseWriter через обёртку: %v", err)
+	}
+	if !recorder.Flushed {
+		t.Fatal("Flush не дошёл до исходного ResponseWriter")
+	}
+}
+
 func TestRequestLogRecord(t *testing.T) {
 	t.Parallel()
 

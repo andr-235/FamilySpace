@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	// DefaultDir — каталог миграций в будущем runtime-образе Chat.
+	// DefaultDir — каталог миграций в runtime-образе Chat.
 	DefaultDir = "/app/migrations"
 	// DefaultLockTimeout — время ожидания блокировки другим процессом.
 	DefaultLockTimeout = 30 * time.Second
