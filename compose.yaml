@@ -117,6 +117,38 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  # Единственная публикация стека: PWA и оба API за одним origin.
+  # Образ собирается из уже проверенного deploy/gateway/Dockerfile 8.1;
+  # серверные переменные и секреты в сборку не передаются.
+  gateway:
+    image: familyspace-gateway:local
+    build:
+      context: .
+      dockerfile: deploy/gateway/Dockerfile
+    ports:
+      # Только loopback: внутренние сервисы и административный порт Caddy
+      # наружу не публикуются.
+      - "127.0.0.1:8080:80"
+    depends_on:
+      # Приложение поднимается после готовности обоих upstream, но уже
+      # запущенный gateway не перестаёт проксировать при их деградации.
+      core-api:
+        condition: service_healthy
+      chat:
+        condition: service_healthy
+    healthcheck:
+      # curl есть в образе Caddy на Alpine. Проверяется выдача PWA по
+      # внутреннему порту 80; /api и /chat не затрагиваются, поэтому отказ
+      # базы или Chat не делает gateway unhealthy, пока Caddy отдаёт статику.
+      test: ["CMD-SHELL", "curl --fail --silent --show-error --max-time 4 http://127.0.0.1:80/ | grep -q 'id=\"root\"'"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    # По design: gateway — 10 с, Go-сервисы — 15 с, PostgreSQL — 30 с.
+    stop_grace_period: 10s
+    restart: unless-stopped
+
   # Интеграционные тесты против реальной PostgreSQL. Сервис входит только в
   # профиль test: обычный `docker compose up` его не запускает. Runtime-образ
   # Core API не меняется — тестам нужен компилятор Go, которого в distroless нет.

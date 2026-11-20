@@ -29,9 +29,9 @@
    docker compose ps -a
    ```
 
-   Все сервисы должны быть `running`; контейнеры с healthcheck (`postgres`, `storage`, `core-api`, `chat`) — `healthy`, one-shot `migrate-core`, `migrate-chat` и `storage-init` — `exited (0)`. Без переменных `CORE_API_VERSION` и `CORE_API_COMMIT` образ собирается со значениями по умолчанию `dev` и `unknown`.
+   Все сервисы должны быть `running`; контейнеры с healthcheck (`postgres`, `storage`, `core-api`, `chat`, `gateway`) — `healthy`, one-shot `migrate-core`, `migrate-chat` и `storage-init` — `exited (0)`. Без переменных `CORE_API_VERSION` и `CORE_API_COMMIT` образ собирается со значениями по умолчанию `dev` и `unknown`.
 
-3. Открыть приложение: <http://127.0.0.1:8080> (адрес начнёт отвечать после подключения gateway на этапе полного стека).
+3. Открыть приложение: <http://127.0.0.1:8080> (единственный опубликованный порт стека).
 
 Значения в `.env.example` — демонстрационные (`local-only`). Они предназначены только для локального Docker Compose и не должны переиспользоваться в других средах.
 
