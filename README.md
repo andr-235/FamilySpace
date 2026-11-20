@@ -29,7 +29,7 @@
    docker compose ps -a
    ```
 
-   Все сервисы должны быть `running`; контейнеры с healthcheck — `healthy`, one-shot `migrate-core` и `storage-init` — `exited (0)`. Без переменных `CORE_API_VERSION` и `CORE_API_COMMIT` образ собирается со значениями по умолчанию `dev` и `unknown`.
+   Все сервисы должны быть `running`; контейнеры с healthcheck (`postgres`, `storage`, `core-api`, `chat`) — `healthy`, one-shot `migrate-core`, `migrate-chat` и `storage-init` — `exited (0)`. Без переменных `CORE_API_VERSION` и `CORE_API_COMMIT` образ собирается со значениями по умолчанию `dev` и `unknown`.
 
 3. Открыть приложение: <http://127.0.0.1:8080> (адрес начнёт отвечать после подключения gateway на этапе полного стека).
 
@@ -355,7 +355,7 @@ docker compose exec -T postgres psql --username postgres --dbname familyspace `
 | Изоляция | своя база | подключение к `familyspace`, `SELECT 1` и `current_database()` дают ожидаемый результат |
 | Изоляция | чужая база | подключение к `familyspace_chat` отклонено с SQLSTATE `42501`, у `PUBLIC` нет `CONNECT` |
 
-Недоступность в тестах readiness — реальная транспортная ошибка: пул направлен через TCP-релей в тестовом процессе, релей не формирует ни одного ответа PostgreSQL, а SQL-запросы выполняет настоящая база. Хранилище покрыто контрактными тестами задачи 5.3; функциональность Chat остаётся задачей 6.4.
+Недоступность в тестах readiness — реальная транспортная ошибка: пул направлен через TCP-релей в тестовом процессе, релей не формирует ни одного ответа PostgreSQL, а SQL-запросы выполняет настоящая база. Хранилище покрыто контрактными тестами задачи 5.3; интеграционные тесты и документация Chat — задача 6.4, см. раздел [Chat](#chat).
 
 ### Диагностика Core API
 
@@ -374,6 +374,213 @@ docker compose exec -T postgres psql --username postgres --dbname familyspace `
 
 Безопасность диагностики: DSN, пароли, S3-endpoint и ключи доступа не печатаются и не коммитятся, `.env` остаётся вне Git. Тома не удаляются ради обычной ошибки — `docker compose down -v` применяется только осознанно. `DROP` выполняется лишь для опознанного объекта, созданного вами, и без `CASCADE` по пользовательской базе. Порты PostgreSQL и хранилища не публикуются, поэтому доступ — только через `docker compose exec` и `docker compose run`. Интеграционные тесты не изменяют `public`, не подключаются к `familyspace_chat` и удаляют только собственные тестовые объекты.
 
+## Chat
+
+Chat — отдельный Go-модуль `backend/chat` и отдельный процесс. Он слушает внутренний порт `8080`, имеет собственные конфигурацию, образ, миграции и базу `familyspace_chat` и не обращается к базе Core API ни напрямую, ни через внутренние вызовы. Остановка или отказ Chat не затрагивают Core API: сервисы связаны только сетью Compose и общим `.env` для подстановки паролей.
+
+Функциональности переписки на этапе bootstrap нет: доменных таблиц и экранов сообщений не существует, схема содержит только служебную `goose_db_version`, а маршруты ограничены служебными эндпоинтами.
+
+### Две базы и две роли
+
+| Что | Core API | Chat |
+| --- | --- | --- |
+| База | `familyspace` | `familyspace_chat` |
+| Роль | `familyspace_core` | `familyspace_chat` |
+| Строка подключения | `CORE_DATABASE_DSN`, собирается Compose | `CHAT_DATABASE_DSN`, собирается Compose |
+| Миграции | `migrate-core`, `backend/core/migrations` | `migrate-chat`, `backend/chat/migrations` |
+| Служебная таблица версий | `goose_db_version` в `familyspace` | `goose_db_version` в `familyspace_chat` |
+
+- Обе базы живут в одном контейнере `postgres`, но изолированы правами PostgreSQL: `REVOKE CONNECT ... FROM PUBLIC`, `CONNECT` выдан только владельцу базы. Роль Chat не подключается к `familyspace`, роль Core API — к `familyspace_chat`; это проверяет интеграционный тест реальными ответами PostgreSQL, а не соглашение об именах.
+- Chat читает только `CHAT_DATABASE_DSN`. Интеграционный тест подставляет в `CORE_DATABASE_DSN` заведомо неверное значение и подтверждает, что конфигурация Chat этот параметр не читает.
+- Пароли в `.env` не дублируются в строках подключения: `CORE_DB_PASSWORD` и `CHAT_DB_PASSWORD` подставляются Compose при сборке DSN.
+
+### Переменные и порядок запуска
+
+Единственный обязательный параметр Chat — `CHAT_DATABASE_DSN` с базой и ролью `familyspace_chat`. В Compose он не задаётся вручную: сервисы `chat`, `migrate-chat` и `chat-integration-test` получают его из `CHAT_DB_PASSWORD`. `CORE_DATABASE_DSN` и `S3_*` в окружение Chat не передаются — сервису они не нужны.
+
+Порядок при `docker compose up -d`:
+
+1. `postgres` переходит в `healthy`;
+2. `migrate-chat` — one-shot, применяет миграции и завершается с кодом 0;
+3. `chat` стартует только после успешного `migrate-chat` и становится `healthy`.
+
+`chat migrate` **не** запускается автоматически внутри `chat serve`: схема обновляется отдельным шагом до старта сервиса. Постоянный сервис `migrate-chat` использует тот же образ `familyspace-chat:local`, что и `chat`, и отличается только командой `migrate`.
+
+Ручной запуск из корня репозитория:
+
+```powershell
+docker compose up -d postgres
+docker compose run --rm migrate-chat     # первый запуск: "applied":1, повторный: "applied":0
+docker compose up -d chat                # migrate-chat выполняется первым по depends_on
+docker compose ps -a chat migrate-chat
+```
+
+`docker compose run` заменяет команду сервиса целиком: чтобы передать флаги подкоманде, её указывают явно, например `docker compose run --rm migrate-chat migrate --lock-timeout 5s`.
+
+Повторный запуск миграций безопасен: уже применённые версии не применяются заново, состав `goose_db_version` не меняется. Чтение применённых версий:
+
+```powershell
+docker compose exec -T postgres psql --username postgres --dbname familyspace_chat `
+  -c "SELECT id, version_id, is_applied, tstamp FROM goose_db_version ORDER BY id;"
+```
+
+### Сборка образа, версия и коммит
+
+```powershell
+$env:CHAT_VERSION = "local"
+$env:CHAT_COMMIT = (git rev-parse --short HEAD)
+docker compose build chat migrate-chat
+docker compose up -d --no-deps --force-recreate chat
+```
+
+Образ `familyspace-chat:local` собирается multi-stage: закреплённый `golang:1.26.11-trixie`, runtime — distroless nonroot, в котором нет shell, `curl` и `wget`. Версия и коммит передаются через `-ldflags` и возвращаются в `GET /v1/info`; без переменных окружения используются значения `dev` и `unknown`. Изменение `.env` не меняет уже запущенный контейнер: новые переменные применяются пересозданием (`--force-recreate`), а новые значения версии и коммита — только пересборкой.
+
+### Проверка Docker health
+
+```powershell
+docker compose ps chat
+docker inspect --format '{{.State.Health.Status}}' familyspace-chat-1
+```
+
+Healthcheck выполняет сам бинарник: в distroless нет `curl` и `wget`, поэтому готовность проверяется подкомандой `chat healthcheck --url http://127.0.0.1:8080/readyz` изнутри контейнера. Код выхода 0 означает, что `/readyz` вернул 200:
+
+```powershell
+docker compose exec chat /usr/local/bin/chat healthcheck --url http://127.0.0.1:8080/readyz
+echo $LASTEXITCODE
+```
+
+### Служебные маршруты
+
+Порт Chat на хост не публикуется, поэтому запросы выполняются из сети Compose по имени сервиса. Сеть проекта называется `familyspace_default` (из `name: familyspace` в `compose.yaml`). Отдельный образ для диагностики не нужен: `curl` уже есть в зафиксированном образе хранилища. Переменная ниже собирает команду временного клиента:
+
+```powershell
+$chatCurl = @("run", "--rm", "--network", "familyspace_default", "--entrypoint", "curl",
+  "chrislusf/seaweedfs:4.54@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15")
+docker @chatCurl --silent --show-error --include http://chat:8080/healthz
+docker @chatCurl --silent --show-error --include http://chat:8080/readyz
+docker @chatCurl --silent --show-error --include http://chat:8080/v1/info
+docker @chatCurl --silent --show-error --include http://chat:8080/v1/status
+```
+
+Ожидаемые ответы при доступной базе:
+
+| Маршрут | Код | Тело |
+| --- | --- | --- |
+| `GET /healthz` | 200 | `{"status":"ok"}` |
+| `GET /readyz` | 200 | `{"status":"ok","checks":[{"name":"database","state":"ok"}]}` |
+| `GET /v1/info` | 200 | `{"service":"chat","version":"...","commit":"..."}` |
+| `GET /v1/status` | 200 | статус `ok` и та же проверка `database` |
+
+Состояние `not_integrated` в рабочей сборке Chat не появляется: проверка `database` интегрирована и выполняется при каждом запросе (`SELECT 1` с ограничением 2 с). Ложной готовности нет: 200 возможен только при реально доступной базе.
+
+Прямой запрос с внешним префиксом возвращает JSON 404 — префикс `/chat` удаляет gateway, а не сервис:
+
+```powershell
+docker @chatCurl --silent --show-error --include http://chat:8080/chat/v1/info
+```
+
+Ожидается `HTTP/1.1 404` и тело `{"code":"not_found","message":"маршрут не найден"}`.
+
+### Модульные тесты
+
+Go на хост-машине не требуется:
+
+```powershell
+docker run --rm -v "${PWD}/backend/chat:/src" -w /src golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d go test -count=1 ./...
+docker run --rm -v "${PWD}/backend/chat:/src" -w /src golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d go vet ./...
+docker run --rm -v "${PWD}/backend/chat:/src" -w /src golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d go mod verify
+```
+
+Обычные тесты не обращаются к PostgreSQL: пакет `internal/integration` без build tag содержит `doc.go` и не компилирует ни одного теста (`[no test files]`). Race detector требует cgo и доступен в том же образе:
+
+```powershell
+docker run --rm -v "${PWD}/backend/chat:/src" -w /src golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d go test -race -count=1 ./...
+```
+
+### Интеграционные тесты
+
+Интеграционные тесты лежат в `backend/chat/internal/integration` и отделены build tag `integration`. Заглушек СУБД нет: SQL выполняет настоящая PostgreSQL 18.7 из Compose, транспортная недоступность базы моделируется прозрачным TCP-релеем в тестовом процессе, который не формирует ни одного ответа PostgreSQL.
+
+| Что | Значение |
+| --- | --- |
+| Build tag | `integration` |
+| Конфигурация подключения | `CHAT_DATABASE_DSN` — отсутствие параметра падает тестом, а не пропуском |
+| Проверка независимости сервисов | `CORE_API_URL=http://core-api:8080`, задан в сервисе Compose |
+| База и роль | `familyspace_chat`, роль `familyspace_chat` без прав суперпользователя |
+| Изоляция данных | уникальная схема `fs_chat_it_<16 hex>` на каждый тест, удаляется только она |
+| Сервис Compose | `chat-integration-test`: профиль `test`, портов не публикует, зависит от `postgres: service_healthy` |
+| Что не запускается | one-shot `migrate-core` и `storage-init` не перезапускаются: сервис не зависит от цепочки `core-api` |
+
+Перед прогоном стек должен быть поднят (`docker compose up -d`): проверка независимости обращается к работающему Core API, и его отсутствие даёт падение теста, а не пропуск.
+
+```powershell
+docker compose run --rm chat-integration-test
+```
+
+Сервис выполняет `go test -tags=integration -count=1 -timeout=3m ./...`. Отдельный сценарий запускается с явной командой:
+
+```powershell
+docker compose run --rm chat-integration-test `
+  go test -tags=integration -count=1 -run 'TestReadinessTracksRealPostgresAvailability' -v ./internal/integration/
+```
+
+Что покрыто:
+
+| Группа | Сценарий | Что подтверждается |
+| --- | --- | --- |
+| Миграции | чистая схема | схема отсутствовала, принадлежит `familyspace_chat`, baseline применена один раз, в схеме только `goose_db_version` с версиями 0 и 1, доменных таблиц нет, `public` не изменён |
+| Миграции | повторный запуск | `"applied":0`, записи `goose_db_version` и состав объектов схемы идентичны состоянию до запуска |
+| Готовность | недоступная база | `/readyz` 503 `degraded` (`database: failed`), `/v1/status` 503, `/healthz` 200, `/v1/info` 200 |
+| Готовность | доступная база | `/readyz` 200 `ok` (`database: ok`), `/v1/status` 200, SQL через релей возвращает `current_database()=familyspace_chat` |
+| Готовность | повторная недоступность | снова 503 без перезапуска процесса, `/healthz` и `/v1/info` остаются 200 |
+| Готовность | восстановление | 200 без перезапуска процесса и пула, в ответах нет `not_integrated` |
+| Изоляция | своя база | подключение к `familyspace_chat`, `SELECT 1`, `current_database()`, `current_user` |
+| Изоляция | чужая база | `familyspace_chat` → `familyspace` отклонено PostgreSQL с SQLSTATE `42501`; `has_database_privilege` подтверждает отсутствие `CONNECT` у `familyspace_core` на `familyspace_chat`; у `PUBLIC` нет `CONNECT` на обеих базах |
+| Изоляция | конфигурация | `CORE_DATABASE_DSN` не читается, проверенная строка ведёт в `familyspace_chat` |
+| Сервисы | независимость | Core API до и после реальной работы тестов Chat отвечает 200 на `/healthz`, `/readyz`, `/v1/status`, `/v1/info` с `database: ok` и `storage: ok`, состояние не изменилось |
+
+Сохранность данных: тесты не выполняют `docker compose down -v`, не удаляют базы и рабочую `goose_db_version`, не меняют пароли ролей, не останавливают `postgres` и `storage` и не удаляют контейнеры или тома. В `t.Cleanup` удаляется только схема текущего теста после проверки шаблона имени и владельца. После прогона временных схем не остаётся:
+
+```powershell
+docker compose exec -T postgres psql --username postgres --dbname familyspace_chat `
+  -c "SELECT nspname, pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname LIKE 'fs_chat_it_%';"
+```
+
+### Отказ PostgreSQL
+
+Chat продолжает работать при недоступной базе: процесс не перезапускается, `/healthz` и `/v1/info` отвечают 200, `/readyz` и `/v1/status` — 503 `degraded` с `database: failed`, Docker health переходит в `unhealthy` (12 повторов с интервалом 5 с). После восстановления базы готовность возвращается без перезапуска Chat.
+
+Воспроизводимая проверка — интеграционный тест выше: он моделирует транспортный отказ и восстановление на одном процессе. Ручная демонстрация останавливает общий PostgreSQL, поэтому затрагивает и Core API; данные при этом сохраняются, а оба сервиса восстанавливаются сами. Команды используют `$chatCurl` из раздела [Служебные маршруты](#служебные-маршруты):
+
+```powershell
+docker compose stop postgres
+docker @chatCurl --silent --show-error --include http://chat:8080/readyz    # 503, database: failed
+docker @chatCurl --silent --show-error --include http://chat:8080/healthz   # 200
+docker compose start postgres                                              # дождаться healthy
+docker @chatCurl --silent --show-error --include http://chat:8080/v1/status # снова 200
+```
+
+### Безопасная диагностика
+
+| Симптом | Безопасное действие |
+| --- | --- |
+| `chat` не запускается, `migrate-chat` — `Exited (1)` | `docker compose ps -a chat migrate-chat`, затем `docker compose logs --no-color migrate-chat`. Исправлять причину, а не перезапускать в цикле |
+| `миграции не применены` с версией и файлом | Транзакционная миграция уже откатилась; исправление оформляется новой миграцией, применённая не редактируется |
+| `PostgreSQL недоступен` в `migrate-chat` | Проверить `docker compose ps postgres` и значение `CHAT_DB_PASSWORD`. Смена пароля роли — отдельное осознанное действие через `psql`, а не способ «починить» запуск |
+| `chat` в состоянии `unhealthy`, `/readyz` 503 `database: failed` | Проверить `postgres`; убедиться, что пароль в `.env` совпадает с созданным при инициализации тома. Контейнер Chat не перезапускать: готовность вернётся сама |
+| `/readyz` 200, но данные «не те» | Chat работает только с `familyspace_chat`; содержимое `familyspace` ему недоступно по правам PostgreSQL. Это ожидаемая изоляция |
+| Прямой `/chat/v1/info` отвечает 404 | Ожидаемо: префикс `/chat` удаляет gateway. До этапа 8 внешнего маршрута нет |
+| Осталась схема `fs_chat_it_*` | Возможна после аварийного завершения теста. Проверить имя и владельца запросом из раздела тестов и удалять только схему с владельцем `familyspace_chat` и без активных сессий. `public` и рабочую базу не трогать |
+
+Правила безопасности: не печатать и не коммитить DSN, пароли и содержимое `.env`; не публиковать вывод `docker compose config` — Compose подставляет в него реальные значения из `.env`; не выполнять `docker compose down -v` ради диагностики; не удалять базы, роли и `goose_db_version`; `DROP` применять только к опознанной схеме, созданной вами. Логи Chat не содержат строк подключения и паролей, а причины отказа в `/v1/status` обезличены.
+
+### Ограничения до появления gateway
+
+- Chat доступен только из сети Compose. Порт `8080` на хост не публикуется, внешнего адреса у сервиса нет.
+- Внешний маршрут `/chat/v1/*` появится на этапе 8 вместе с gateway: сейчас прямой запрос с префиксом даёт JSON 404, а HTTP 502 при остановленном Chat через gateway не проверяется.
+- Функциональности переписки нет: нет доменных таблиц, отправки и чтения сообщений, аутентификации. Служебные эндпоинты — единственный контракт сервиса на этом этапе.
+- Проверки через gateway для Chat перенесены в задачи 8.1–8.2 и не считаются выполненными здесь.
+
 ## Версии
 
 Версии зафиксированы точными тегами и digest; запуск на непроверенной платформе не гарантируется (проверено на Windows/amd64).
@@ -383,9 +590,11 @@ docker compose exec -T postgres psql --username postgres --dbname familyspace `
 | PostgreSQL | `postgres:18.7` | `sha256:12060a1464f232e4f8c721538b342687c6f17cead32a389586cd683262b1d848` |
 | S3-хранилище | `chrislusf/seaweedfs:4.54` | `sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15` |
 | Go (сборка служебных команд) | `golang:1.26.11-trixie` | `sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d` |
-| Go (модули) | `1.26.11` в `tools/go.mod` и `backend/core/go.mod` | — |
+| Go (модули) | `1.26.11` в `tools/go.mod`, `backend/core/go.mod` и `backend/chat/go.mod` | — |
 | pgx (PostgreSQL, Core API) | `github.com/jackc/pgx/v5 v5.13.0` | фиксируется в `backend/core/go.sum` |
+| pgx (PostgreSQL, Chat) | `github.com/jackc/pgx/v5 v5.13.0` | фиксируется в `backend/chat/go.sum` |
 | goose (миграции Core API) | `github.com/pressly/goose/v3 v3.30.1` | фиксируется в `backend/core/go.sum` |
+| goose (миграции Chat) | `github.com/pressly/goose/v3 v3.30.1` | фиксируется в `backend/chat/go.sum` |
 | Runtime Go-сервисов и служебных команд | `gcr.io/distroless/static-debian12:nonroot` | `sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab` |
 
 ## Документация

@@ -145,6 +145,33 @@ services:
     restart: "no"
     command: ["go", "test", "-tags=integration", "-count=1", "-timeout=3m", "./..."]
 
+  # Интеграционные тесты Chat против реальной PostgreSQL. Сервис входит только
+  # в профиль test: обычный `docker compose up` его не запускает. Runtime-образ
+  # Chat не меняется — тестам нужен компилятор Go, которого в distroless нет.
+  # Запуск: docker compose run --rm chat-integration-test
+  #
+  # Зависимость только от postgres: цепочка core-api → migrate-core намеренно не
+  # подключается, иначе каждый прогон тестов повторно запускал бы one-shot шаги.
+  # Core API проверяется HTTP-запросами к уже запущенному стеку, поэтому перед
+  # прогоном стек должен быть поднят (`docker compose up -d`); его отсутствие —
+  # падение теста, а не молчаливый пропуск. Порт Chat не публикуется.
+  chat-integration-test:
+    profiles: ["test"]
+    image: golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d
+    working_dir: /src
+    volumes:
+      # Каталог модуля монтируется только для чтения: тесты не меняют исходники.
+      - ./backend/chat:/src:ro
+    environment:
+      CHAT_DATABASE_DSN: "postgres://familyspace_chat:${CHAT_DB_PASSWORD:?Не задан CHAT_DB_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env}@postgres:5432/familyspace_chat?sslmode=disable"
+      CORE_API_URL: "http://core-api:8080"
+      GOFLAGS: "-mod=readonly"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    command: ["go", "test", "-tags=integration", "-count=1", "-timeout=3m", "./..."]
+
   storage:
     image: chrislusf/seaweedfs:4.54@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
     entrypoint: ["/bin/sh", "/opt/familyspace/entrypoint.sh"]
