@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"strings"
@@ -55,27 +56,26 @@ func TestMigrationsApplyOnEmptySchema(t *testing.T) {
 	if err := migrate.Run(ctx, schema.dsn, migrationsDir(t), migrationLockTimeout, logger); err != nil {
 		t.Fatalf("миграции не применились к пустой схеме: %s", sanitized(err, schema.dsn))
 	}
-	t.Logf("baseline-миграция применена за %s", time.Since(started))
+	t.Logf("production-миграции применены за %s", time.Since(started))
 
 	if !schemaTableExists(t, ctx, conn, schema.name, "goose_db_version") {
 		t.Fatal("после миграции в тестовой схеме нет goose_db_version")
 	}
 
 	tables := schemaTables(t, ctx, conn, schema.name)
-	if want := []string{"goose_db_version"}; !reflect.DeepEqual(tables, want) {
-		t.Fatalf("в тестовой схеме таблицы %v, ожидалась только служебная %v", tables, want)
+	if !reflect.DeepEqual(tables, expectedDomainTables) {
+		t.Fatalf("в тестовой схеме таблицы %v, ожидался полный набор %v", tables, expectedDomainTables)
 	}
 
 	versions := versionRows(t, ctx, conn, schema.name)
-	if len(versions) != 2 {
-		t.Fatalf("в goose_db_version %d записей, ожидались baseline и версия 1: %s",
+	if len(versions) != expectedMigrationVersionCount {
+		t.Fatalf("в goose_db_version %d записей, ожидались baseline и 5 применённых версий: %s",
 			len(versions), describeVersions(versions))
 	}
-	if versions[0].VersionID != 0 || !versions[0].IsApplied {
-		t.Fatalf("первая запись не является baseline: %s", describeVersions(versions))
-	}
-	if versions[1].VersionID != 1 || !versions[1].IsApplied {
-		t.Fatalf("версия 1 не отмечена применённой: %s", describeVersions(versions))
+	for index, version := range versions {
+		if version.VersionID != int64(index) || !version.IsApplied {
+			t.Fatalf("версия %d не отмечена применённой: %s", index, describeVersions(versions))
+		}
 	}
 	t.Logf("после миграции: таблицы %v, goose_db_version: %s", tables, describeVersions(versions))
 
@@ -91,8 +91,8 @@ func TestMigrationsApplyOnEmptySchema(t *testing.T) {
 	}
 
 	logText := logs.String()
-	if !strings.Contains(logText, `"applied":1`) {
-		t.Fatalf("журнал не подтверждает применение одной миграции: %s", logText)
+	if !strings.Contains(logText, fmt.Sprintf(`"applied":%d`, expectedAppliedOnEmptySchema)) {
+		t.Fatalf("журнал не подтверждает применение %d миграций на пустой схеме: %s", expectedAppliedOnEmptySchema, logText)
 	}
 	assertNoSecrets(t, "журнал миграций", logText, schema.dsn)
 }
@@ -111,6 +111,15 @@ func TestMigrationsRerunDoNotReapply(t *testing.T) {
 
 	if err := migrate.Run(ctx, schema.dsn, migrationsDir(t), migrationLockTimeout, discardLogger()); err != nil {
 		t.Fatalf("подготовительный запуск миграций завершился ошибкой: %s", sanitized(err, schema.dsn))
+	}
+
+	// Данные, созданные после первого применения, обязаны пережить повторный
+	// запуск миграций.
+	data := connect(t, schema.dsn)
+	var preservedSpace string
+	if err := data.QueryRow(ctx,
+		`INSERT INTO spaces (state) VALUES ('active') RETURNING id`).Scan(&preservedSpace); err != nil {
+		t.Fatalf("не удалось создать данные до повторного запуска: %v", err)
 	}
 
 	versionsBefore := versionRows(t, ctx, conn, schema.name)
@@ -133,6 +142,18 @@ func TestMigrationsRerunDoNotReapply(t *testing.T) {
 		t.Fatalf("состав объектов схемы изменился после повторного запуска: %v → %v", tablesBefore, tablesAfter)
 	}
 	t.Logf("goose_db_version до и после повторного запуска одинакова: %s", describeVersions(versionsAfter))
+
+	var preservedState string
+	if err := data.QueryRow(ctx,
+		`SELECT state FROM spaces WHERE id = $1`, preservedSpace).Scan(&preservedState); err != nil {
+		t.Fatalf("данные до повторного запуска не сохранились: %v", err)
+	}
+	if preservedState != "active" {
+		t.Fatalf("состояние сохранённого пространства %q, ожидалось active", preservedState)
+	}
+	if got := countRows(t, ctx, data, `SELECT count(*) FROM spaces`); got != 1 {
+		t.Fatalf("после повторного запуска пространств %d, ожидалось 1", got)
+	}
 	if after := publicRelations(t, ctx, conn); !reflect.DeepEqual(relationsBefore, after) {
 		t.Fatalf("повторный запуск изменил объекты public: %v → %v", relationsBefore, after)
 	}
