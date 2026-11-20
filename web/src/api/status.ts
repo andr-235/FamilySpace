@@ -1,6 +1,7 @@
 // Транспорт публичной сводки состояния сервисов.
 //
-// Gateway публикует Core API как /api/v1/status, Chat — как /chat/v1/status.
+// По умолчанию Core API публикуется как /api/v1/status, Chat — как
+// /chat/v1/status; базовые префиксы задаются публичной конфигурацией сборки.
 // Адреса относительные: запросы уходят на собственный origin, без имён хостов
 // и портов. Пробы /healthz и /readyz наружу не публикуются и здесь не
 // используются.
@@ -15,8 +16,7 @@ export type {
   ServiceStatus,
 } from './status.types'
 
-export const CORE_STATUS_URL = '/api/v1/status'
-export const CHAT_STATUS_URL = '/chat/v1/status'
+export { CHAT_STATUS_URL, CORE_STATUS_URL } from './config'
 
 const NETWORK_ERROR = 'Сервис недоступен: сетевая ошибка'
 const INVALID_PAYLOAD_ERROR = 'Сервис недоступен: некорректный ответ API'
