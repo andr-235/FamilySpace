@@ -6,34 +6,35 @@
 
 ## Требования и первичная настройка
 
-Для запуска стека нужны только Docker Desktop и Git: Go и СУБД на хост-машине не устанавливаются, сборка и тесты выполняются внутри контейнеров. Клиент PWA проверяется на хосте (Node.js + Corepack) или в Docker без Node.js на хосте — см. раздел [Клиент PWA](#клиент-pwa-react--typescript).
+Краткий путь от клонирования репозитория до работающего стека. Полный набор команд — в разделе [Полный стек Docker Compose](#полный-стек-docker-compose).
 
-- Windows 10/11 с включённым WSL 2 (поддерживаемая среда);
-- Docker Desktop с Docker Compose v2 — проверить командой `docker compose version`;
-- Git для получения репозитория.
+Поддерживаемая среда — Windows 10/11 с WSL 2 и Docker Desktop; проверено на Windows/amd64, точные версии образов — в разделе [Версии](#версии).
+
+- Docker Desktop запущен, Docker Engine отвечает: `docker info` завершается без ошибок.
+- Docker Compose как плагин Docker CLI: `docker compose version` печатает версию (проверено на `v5.7.0`); устаревший отдельный бинарник `docker-compose` не используется.
+- Git нужен для получения репозитория и подстановки коммита в build args.
+- Go, Node.js, PostgreSQL и S3-сервер на хост не устанавливаются: сборка, тесты и запуск выполняются в контейнерах, а документированная настройка вызывает только `docker compose` и `git`. Клиент PWA при необходимости проверяется на хосте (Node.js + Corepack) или в Docker без Node.js — см. раздел [Клиент PWA](#клиент-pwa-react--typescript).
 
 ### Первичная настройка
 
-1. Скопировать шаблон окружения в `.env` (PowerShell):
+1. Создать `.env` из шаблона, не перезаписывая существующий файл:
 
    ```powershell
-   Copy-Item .env.example .env
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
    ```
 
-2. Запустить стек из корня репозитория и проверить состояние контейнеров. Версия и коммит образа передаются из Git:
+   Значения в `.env.example` — демонстрационные (`local-only`) и предназначены только для локального Docker Compose; в других средах они не переиспользуются.
+
+2. Запустить стек из корня репозитория и дождаться готовности:
 
    ```powershell
-   $env:CORE_API_VERSION = "local"
-   $env:CORE_API_COMMIT = (git rev-parse --short HEAD)
-   docker compose up --build -d
+   docker compose up --build -d --wait
    docker compose ps -a
    ```
 
-   Все сервисы должны быть `running`; контейнеры с healthcheck (`postgres`, `storage`, `core-api`, `chat`, `gateway`) — `healthy`, one-shot `migrate-core`, `migrate-chat` и `storage-init` — `exited (0)`. Без переменных `CORE_API_VERSION` и `CORE_API_COMMIT` образ собирается со значениями по умолчанию `dev` и `unknown`.
+   Все сервисы с healthcheck (`postgres`, `storage`, `core-api`, `chat`, `gateway`) должны быть `healthy`, one-shot `migrate-core`, `migrate-chat` и `storage-init` — `exited (0)`. `--wait` не возвращает управление до готовности и успешного завершения one-shot шагов; без него команда завершается сразу после запуска контейнеров.
 
-3. Открыть приложение: <http://127.0.0.1:8080> (единственный опубликованный порт стека).
-
-Значения в `.env.example` — демонстрационные (`local-only`). Они предназначены только для локального Docker Compose и не должны переиспользоваться в других средах.
+3. Открыть приложение: <http://127.0.0.1:8080> — единственный постоянный опубликованный порт стека.
 
 ### Остановка
 
@@ -41,11 +42,185 @@
 docker compose down
 ```
 
-Именованные тома с данными сохраняются: повторный запуск не требует повторной инициализации схемы и хранилища.
+Команда останавливает и удаляет контейнеры и сеть проекта, а именованные тома с данными сохраняет: повторный запуск не требует повторной инициализации схемы и хранилища. Различия `stop`, `start`, `down` и `down -v` — в разделе [Остановка и повторный запуск](#остановка-и-повторный-запуск).
 
 ### Запуск без `.env`
 
-Обязательные переменные объявлены в Compose как `${VAR:?сообщение}`, поэтому запуск без `.env` завершается ошибкой, которая называет отсутствующую переменную. Решение — создать файл командой `Copy-Item .env.example .env`.
+Без `.env` стек не стартует: обязательные переменные объявлены в `compose.yaml` как `${VAR:?сообщение}`, поэтому Compose завершается с кодом 1 и ошибкой, которая называет отсутствующую переменную и команду копирования, например `Не задан CORE_DB_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env`. Решение — шаг 1 первичной настройки; существующий `.env` не перезаписывается, потому что в нём могут быть изменённые локальные значения.
+
+## Полный стек Docker Compose
+
+Раздел описывает эксплуатацию локального стека целиком: сборку с версией и коммитом, проверку конфигурации и доступности, журналы, остановку, dev-профиль, доступ к служебным сервисам и сброс данных. Подготовка окружения и первый запуск — в разделе [Требования и первичная настройка](#требования-и-первичная-настройка); одинаковые команды здесь не повторяются. Устройство отдельных частей — в разделах [Инфраструктура](#инфраструктура), [Core API](#core-api), [Chat](#chat), [Клиент PWA](#клиент-pwa-react--typescript) и [Gateway (Caddy)](#gateway-caddy). Все команды выполняются из корня репозитория в PowerShell.
+
+### Проверка конфигурации и запуск
+
+Проверка синтаксиса Compose и подстановки обязательных переменных без запуска контейнеров:
+
+```powershell
+docker compose config --quiet
+```
+
+Запуск — `docker compose up --build -d --wait` из раздела [Требования и первичная настройка](#требования-и-первичная-настройка), состояние контейнеров — `docker compose ps -a`. Версия и коммит передаются только в build args сервисов `core-api`, `migrate-core`, `chat` и `migrate-chat` (`CORE_API_VERSION`/`CORE_API_COMMIT` и `CHAT_VERSION`/`CHAT_COMMIT` из `compose.yaml`); `gateway` собирается без них и серверных переменных не получает. Чтобы значения попали в образ, задать их до сборки:
+
+```powershell
+$env:CORE_API_VERSION = "local"
+$env:CORE_API_COMMIT = (git rev-parse --short HEAD)
+$env:CHAT_VERSION = "local"
+$env:CHAT_COMMIT = (git rev-parse --short HEAD)
+```
+
+Без переменных используются значения по умолчанию `dev` и `unknown`, а `GET /v1/info` возвращает то, что было собрано.
+
+- `docker compose up -d` создаёт и запускает контейнеры и сразу возвращает управление, не дожидаясь healthcheck;
+- `docker compose up -d --wait` дополнительно ждёт перехода в `healthy` и успешного завершения one-shot шагов; ненулевой код возврата означает, что готовность не достигнута;
+- `healthy` — healthcheck контейнера проходит, `starting` — ещё выполняется, `unhealthy` — перестал проходить после старта;
+- `exited (0)` у one-shot сервисов — ожидаемый результат успешного одноразового шага, а не сбой.
+
+Порядок запуска: `postgres` и `storage` → `healthy`; `migrate-core`, `migrate-chat` и `storage-init` → `exited (0)`; `core-api` и `chat` → `healthy`; `gateway` → `healthy`. Приложение открывается на <http://127.0.0.1:8080> — единственном постоянном опубликованном порту стека; `web-dev` без профиля `dev` не создаётся.
+
+| Сервис | Состояние после запуска |
+| --- | --- |
+| postgres | running / healthy |
+| storage | running / healthy |
+| core-api | running / healthy |
+| chat | running / healthy |
+| gateway | running / healthy |
+| migrate-core | exited (0) |
+| migrate-chat | exited (0) |
+| storage-init | exited (0) |
+
+### Проверка доступности
+
+```powershell
+curl.exe -i http://127.0.0.1:8080/
+curl.exe -i http://127.0.0.1:8080/api/v1/status
+curl.exe -i http://127.0.0.1:8080/chat/v1/status
+```
+
+Проверяются HTTP-статус, заголовок `Content-Type` и основные поля JSON:
+
+- `/` — 200 и `text/html`: оболочка PWA из gateway;
+- `/api/v1/status` — 200 и `application/json` при доступных PostgreSQL и бакете; в теле `status: "ok"` и проверки `database: "ok"`, `storage: "ok"`, при отказе зависимости — 503 и провал в теле;
+- `/chat/v1/status` — 200 и `application/json` при доступной PostgreSQL; в теле `status: "ok"` и `database: "ok"`.
+
+Это не smoke-проверка этапа 9 (`tools/cmd/smoke`, задача 9.1): здесь проверяются только три маршрута вручную. Полная матрица маршрутов gateway — в разделе [Gateway (Caddy)](#gateway-caddy).
+
+### Журналы
+
+```powershell
+docker compose logs --tail=100 gateway core-api chat
+docker compose logs --tail=100 postgres storage
+docker compose logs --tail=100 migrate-core migrate-chat storage-init
+```
+
+Непрерывный просмотр и выход:
+
+```powershell
+docker compose logs -f --tail=20 gateway core-api chat
+# выход — Ctrl+C; контейнеры продолжают работать
+```
+
+Как отличать причины:
+
+- отказ зависимости начинается с недоступности (`connection refused`, `PostgreSQL недоступен`, `бакет не найден`) и повторяется у зависимого сервиса при доступном собственном процессе;
+- ошибка приложения — собственная ошибка процесса или миграции с версией и файлом при доступных зависимостях;
+- `migrate-core`, `migrate-chat` и `storage-init` выполняют один прогон и завершаются; их журнал читается после `up` той же командой `logs`, а также `docker compose logs --no-color <сервис>`.
+
+Журналы не содержат паролей, DSN, S3-ключей и содержимого пользовательских данных: причины отказа называют безопасные категории.
+
+### Остановка и повторный запуск
+
+`docker compose down` останавливает и удаляет контейнеры проекта, не удаляя именованные тома, а `docker compose up -d --wait` запускает стек снова. Различия команд:
+
+| Команда | Что делает | Данные |
+| --- | --- | --- |
+| `docker compose stop` | останавливает контейнеры, не удаляя их | тома сохраняются |
+| `docker compose start` | снова запускает остановленные контейнеры | тома сохраняются |
+| `docker compose down` | останавливает и удаляет контейнеры и сеть проекта | **именованные тома сохраняются** |
+| `docker compose down -v` | то же плюс удаление именованных томов | **данные удаляются** — см. [Сброс данных](#сброс-данных) |
+
+Обычный `down` не затрагивает тома `familyspace_pgdata` и `familyspace_storagedata`: повторный `up` не требует повторной инициализации схемы и хранилища, а версии в `goose_db_version` остаются прежними. Отдельный сервис останавливается и запускается командами `docker compose stop <сервис>` и `docker compose start <сервис>`. Чтение применённых миграций — в разделах [Миграции PostgreSQL](#миграции-postgresql) и [Chat](#chat).
+
+### Dev-профиль Vite
+
+```powershell
+docker compose --profile dev config --quiet
+docker compose --profile dev up -d --wait
+docker compose --profile dev ps -a
+```
+
+- приложение — <http://127.0.0.1:5173/>; публикуется только loopback-порт;
+- маршрут: браузер → Vite (`127.0.0.1:5173`) → gateway (`gateway:80`) → `core-api` / `chat`; Vite не переписывает `/api` и `/chat`, внешние префиксы удаляет Caddy, поэтому пути совпадают с обычным стеком;
+- HMR применяет изменения frontend-файлов без пересборки gateway, Core API и Chat; на Windows Docker Desktop доставляет их опросом файлов;
+- постоянный gateway остаётся на `127.0.0.1:8080`, базовые сервисы и маршрутизация не меняются;
+- остановка только dev-сервера — `docker compose stop web-dev`; backend и gateway продолжают работать, повторный `docker compose --profile dev up -d --wait` возвращает Vite;
+- полное удаление контейнеров профиля — `docker compose --profile dev down`: обычный `docker compose down` профильные контейнеры не удаляет, и оставшийся `web-dev` может не стартовать после пересоздания сети; тогда его пересоздают командой `docker compose --profile dev up -d --wait --force-recreate web-dev`.
+
+Устройство профиля, проверка прокси и ограничения — в разделе [Dev-профиль в Docker Compose](#dev-профиль-в-docker-compose). Локальный `corepack pnpm dev` на хосте прокси не включает: без серверного флага `FS_DEV_PROXY_TARGET` Vite отвечает на `/api` и `/chat` оболочкой SPA, и для реальных ответов нужен профиль `dev`.
+
+### Exec-доступ и диагностика
+
+PostgreSQL и хранилище портов на хост не публикуют, поэтому доступ идёт через сеть Compose:
+
+```powershell
+docker compose exec postgres psql --username postgres --dbname familyspace
+docker compose exec -T postgres psql --username postgres --dbname familyspace -c "SELECT 1;"
+docker compose exec -T postgres psql --username postgres --dbname familyspace `
+  -c "SELECT id, version_id, is_applied FROM goose_db_version ORDER BY id;"
+```
+
+- `exec` выполняет команду в уже запущенном контейнере; `-T` отключает TTY и нужен для неинтерактивного вывода;
+- `psql` без `-c` открывает интерактивную сессию, выход — `\q`;
+- здесь выполняются только чтение служебной таблицы и `SELECT 1`; изменяющие пользовательские данные запросы не документированы и не выполняются.
+
+Хранилище проверяется имеющимися командами без публикации порта:
+
+```powershell
+docker compose run --rm storage-init --check
+docker compose run --rm storage-init --check-anonymous
+```
+
+`--check` подтверждает доступность и наличие бакета без создания, `--check-anonymous` — что неподписанный запрос отклоняется; объекты обе команды не удаляют. `storage-init` без флагов создаёт отсутствующий бакет, поэтому с проверяемым «отсутствующим» именем его не запускают.
+
+Проверка готовности без shell — тем же бинарником, что использует healthcheck:
+
+```powershell
+docker compose exec -T core-api /usr/local/bin/core healthcheck --url http://127.0.0.1:8080/readyz
+docker compose exec -T chat /usr/local/bin/chat healthcheck --url http://127.0.0.1:8080/readyz
+```
+
+Ограничения доступа:
+
+- `core-api` и `chat` работают в distroless-образе: shell, `curl` и `wget` в них отсутствуют, поэтому `docker compose exec <сервис> sh` не выполняется;
+- внутренние порты не публикуются и не пробрасываются вручную; наружу открыт только gateway на loopback;
+- `docker inspect`, `docker compose config` и команды вывода окружения не используются для показа переменных: `config` подставляет реальные значения из `.env`, включая пароли и S3-ключи.
+
+### Сброс данных
+
+```powershell
+docker compose down -v
+```
+
+> **Внимание: команда разрушительная.** `-v` удаляет именованные тома `familyspace_pgdata` (обе базы PostgreSQL) и `familyspace_storagedata` (объекты SeaweedFS). Применять только для сознательного сброса локальной среды; обычная остановка — `docker compose down` без `-v` — данные сохраняет.
+
+Следующий запуск создаёт пустые базы и хранилище заново: init-скрипт PostgreSQL создаёт базы и роли, `migrate-core` и `migrate-chat` применяют baseline, `storage-init` создаёт бакет. Восстановления удалённых данных из репозитория нет: резервные копии в Git не хранятся.
+
+### Диагностика типичных проблем
+
+| Проблема | Что проверить |
+| --- | --- |
+| Docker Desktop недоступен | Состояние Docker Engine: `docker info`, затем запуск Docker Desktop |
+| Нет `.env` | Копирование `.env.example` в `.env`; ошибка Compose называет отсутствующую переменную |
+| Контейнер `unhealthy` | `docker compose ps -a`, healthcheck сервиса и его журнал |
+| Ошибка миграции | Журнал `migrate-core` / `migrate-chat`; транзакционная миграция уже откатилась |
+| Gateway возвращает 502 | Доступность соответствующего upstream: `docker compose ps core-api` или `chat` |
+| API возвращает 503 | Проверки PostgreSQL и S3 в `/v1/status`; бакет — `storage-init --check` |
+| Dev-порт 5173 недоступен | Профиль `dev`, контейнер `web-dev` и его журнал |
+| `web-dev` не стартует: `network ... not found` | Контейнер остался от прежней сети: `docker compose --profile dev down` или `docker compose --profile dev up -d --wait --force-recreate web-dev` |
+| Vite не видит изменения | HMR и опрос файлов (`FS_DEV_WATCH_POLLING`); см. [Dev-профиль в Docker Compose](#dev-профиль-в-docker-compose) |
+| UI показывает старую версию | Кэш и service worker: [Сброс service worker и кэша](#сброс-service-worker-и-кэша) |
+
+Детальные безопасные действия по зависимостям — в разделах [Диагностика Core API](#диагностика-core-api), [Безопасная диагностика](#безопасная-диагностика) (Chat) и [Диагностика клиента](#диагностика-клиента).
 
 ## Инфраструктура
 
@@ -136,11 +311,7 @@ docker run --rm --entrypoint sh -v "${PWD}/deploy/storage:/opt/familyspace:ro" `
 
 ### Сброс локальных данных
 
-```powershell
-docker compose down -v
-```
-
-Команда **удаляет тома `pgdata` и `storagedata` вместе с данными**. Применять только когда данные не нужны: следующий запуск создаст пустые базы и хранилище и повторно применит инициализацию. Обычная остановка (`docker compose down` без `-v`) данные сохраняет.
+Разрушительный сброс описан вместе с предупреждением в разделе [Сброс данных](#сброс-данных): `docker compose down -v` удаляет тома `pgdata` и `storagedata` вместе с данными. Обычная остановка (`docker compose down` без `-v`) данные сохраняет.
 
 ## Core API
 
