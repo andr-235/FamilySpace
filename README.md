@@ -1145,7 +1145,7 @@ Go Core API + Go Chat; React/TypeScript PWA; PostgreSQL; локальное S3-�
 
 ## Продолжение работы
 
-Перед новой задачей прочитать PROJECT.md и STATE.md. Активное изменение — `bootstrap-familyspace` в `openspec/changes/`; реализация ведётся по группам задач из его `tasks.md`.
+Перед новой задачей прочитать PROJECT.md и STATE.md. `bootstrap-familyspace` завершён и архивирован (`openspec/changes/archive/2026-11-20-bootstrap-familyspace/`); активных changes нет, новая функциональность не начата.
 
 ## Источники контекста
 

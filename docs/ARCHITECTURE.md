@@ -4,9 +4,9 @@
 
 Документ описывает целевое устройство FamilySpace и границы, предложенные в change `bootstrap-familyspace`.
 
-**Реализация не завершена (на 2026-11-19).** Подготовлены структура каталогов, `.env.example`, требования в README и пять ADR со статусом «предложено»; `backend/core`, `backend/chat`, `web`, `deploy`, `tools` содержат только `.gitkeep`, `compose.yaml` и код сервисов отсутствуют. Ни одно утверждение ниже не подтверждает работающий код: подтверждение появится в `STATE.md` после реальных проверок. Текущий прогресс задач — `openspec/changes/bootstrap-familyspace/tasks.md`.
+**Bootstrap реализован и архивирован (2026-11-20).** Структура каталогов, `.env.example`, требования в README, пять ADR со статусом «предложено» и рабочий локальный стек — Core API, Chat, PWA, gateway, PostgreSQL и S3-совместимое хранилище — реализованы, проверены и приняты владельцем. Подтверждённое состояние и результаты проверок — `STATE.md`. Итог bootstrap по задачам — `openspec/changes/archive/2026-11-20-bootstrap-familyspace/tasks.md`.
 
-Источник деталей bootstrap — `openspec/changes/bootstrap-familyspace/design.md`, спецификации change и ADR 0001–0005. Здесь фиксируется устойчивая картина и правила границ, без дублирования реализации.
+Источник деталей bootstrap — `openspec/changes/archive/2026-11-20-bootstrap-familyspace/design.md`, спецификации `openspec/specs/` и ADR 0001–0005. Здесь фиксируется устойчивая картина и правила границ, без дублирования реализации.
 
 ## 2. Стек
 
