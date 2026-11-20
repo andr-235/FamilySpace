@@ -265,6 +265,26 @@ services:
     restart: "no"
     command: ["go", "test", "-tags=integration", "-count=1", "-timeout=3m", "./..."]
 
+  # Smoke-проверка внешнего контракта через gateway. Сервис входит только в
+  # профиль test: обычный `docker compose up` его не запускает. Go на хосте не
+  # нужен — команда собирается тем же Dockerfile, что storage-init.
+  # Запуск: docker compose run --rm smoke
+  smoke:
+    profiles: ["test"]
+    build:
+      context: ./tools
+      args:
+        COMMAND: smoke
+    environment:
+      # Внутренний адрес gateway: проверяются те же внешние пути, что и с хоста.
+      # Порт 8080 на хост публикуется только gateway, поэтому из контейнера
+      # используется имя сервиса.
+      SMOKE_BASE_URL: "http://gateway:80"
+    # depends_on намеренно отсутствует: smoke — наблюдатель, а не оркестратор.
+    # Иначе `docker compose run` поднял бы остановленный Chat через зависимости
+    # gateway, и сценарий отказа перестал бы что-либо проверять.
+    restart: "no"
+
   storage:
     image: chrislusf/seaweedfs:4.54@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15
     entrypoint: ["/bin/sh", "/opt/familyspace/entrypoint.sh"]

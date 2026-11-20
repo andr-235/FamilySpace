@@ -103,7 +103,7 @@ curl.exe -i http://127.0.0.1:8080/chat/v1/status
 - `/api/v1/status` — 200 и `application/json` при доступных PostgreSQL и бакете; в теле `status: "ok"` и проверки `database: "ok"`, `storage: "ok"`, при отказе зависимости — 503 и провал в теле;
 - `/chat/v1/status` — 200 и `application/json` при доступной PostgreSQL; в теле `status: "ok"` и `database: "ok"`.
 
-Это не smoke-проверка этапа 9 (`tools/cmd/smoke`, задача 9.1): здесь проверяются только три маршрута вручную. Полная матрица маршрутов gateway — в разделе [Gateway (Caddy)](#gateway-caddy).
+Это не smoke-проверка этапа 9 ([`tools/cmd/smoke`](#smoke-через-gateway)): здесь проверяются только три маршрута вручную. Полная матрица маршрутов gateway — в разделе [Gateway (Caddy)](#gateway-caddy).
 
 ### Журналы
 
@@ -221,6 +221,106 @@ docker compose down -v
 | UI показывает старую версию | Кэш и service worker: [Сброс service worker и кэша](#сброс-service-worker-и-кэша) |
 
 Детальные безопасные действия по зависимостям — в разделах [Диагностика Core API](#диагностика-core-api), [Безопасная диагностика](#безопасная-диагностика) (Chat) и [Диагностика клиента](#диагностика-клиента).
+
+## Проверки
+
+Единый набор проверок кода и запущенного стека. Команды выполняются из корня репозитория в PowerShell; блок «Клиент» начинается с перехода в `web/`. Go, Node.js и pnpm на хосте не обязательны: используются закреплённые образы из раздела [Версии](#версии). Устройство и подробности каждого набора — в разделах [Core API](#core-api), [Chat](#chat) и [Клиент PWA](#клиент-pwa-react--typescript).
+
+### Smoke через gateway
+
+`tools/cmd/smoke` проверяет внешний контракт через единственный опубликованный порт приложения. Стек должен быть запущен.
+
+```powershell
+docker compose run --rm smoke
+```
+
+Проверяются девять маршрутов:
+
+| Маршрут | Ожидание |
+| --- | --- |
+| `/` | 200, `text/html`, HTML-оболочка PWA |
+| `/status` | 200, `text/html`, тот же SPA-fallback |
+| `/api/v1/info` | 200, `application/json`, `service: "core-api"`, непустые `version` и `commit` |
+| `/api/v1/status` | 200, `status: "ok"`, проверки `database` и `storage` — `ok` |
+| `/chat/v1/info` | 200, `application/json`, `service: "chat"`, непустые `version` и `commit` |
+| `/chat/v1/status` | 200, `status: "ok"`, проверка `database` — `ok` |
+| `/api/does-not-exist` | 404, JSON, `code: "not_found"` и непустой `message` |
+| `/chat/does-not-exist` | 404, JSON, `code: "not_found"` и непустой `message` |
+| `/api/healthz` | 404, JSON, `code: "not_found"` (проба не опубликована) |
+
+Результат каждой строки — `PASS` или `FAIL` с причиной, в конце — `Итог: пройдено N из 9` и `ИТОГ: PASS` либо `ИТОГ: FAIL`:
+
+- все проверки пройдены — код завершения 0;
+- хотя бы одна проверка провалена — код 1;
+- некорректные `-url` или `-timeout` — код 2.
+
+Параметры: `-url` — базовый URL gateway (по умолчанию `SMOKE_BASE_URL` из окружения, иначе `http://127.0.0.1:8080`), `-timeout` — таймаут одного HTTP-запроса (по умолчанию `5s`). В Compose сервис `smoke` получает `SMOKE_BASE_URL=http://gateway:80` и входит в профиль `test`, поэтому обычный `docker compose up` его не запускает. `depends_on` у сервиса нет: smoke не поднимает остановленные зависимости, а фиксирует отказ. После изменения `tools/` образ пересобирается командой `docker compose run --rm --build smoke`.
+
+С хоста при установленном Go 1.26.11:
+
+```powershell
+cd tools
+go run ./cmd/smoke
+cd ..
+```
+
+Отказы зависимостей воспроизводятся без разрушительных действий:
+
+```powershell
+docker compose stop chat
+docker compose run --rm smoke   # FAIL на /chat/v1/*, 502 от gateway, exit 1
+docker compose start chat       # дождаться healthy
+docker compose stop storage
+docker compose run --rm smoke   # FAIL на /api/v1/status, 503 degraded, exit 1
+docker compose start storage    # дождаться healthy
+```
+
+### Go: модульные тесты, vet и проверка модулей
+
+```powershell
+$goImage = "golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d"
+docker run --rm -v "${PWD}/backend/core:/src" -w /src $goImage sh -c "go test -count=1 ./... && go vet ./... && go mod verify"
+docker run --rm -v "${PWD}/backend/chat:/src" -w /src $goImage sh -c "go test -count=1 ./... && go vet ./... && go mod verify"
+docker run --rm -v "${PWD}/tools:/src" -w /src $goImage sh -c "go test -count=1 ./... && go vet ./... && go mod verify"
+```
+
+Ожидается `ok` для каждого пакета и `all modules verified`; PostgreSQL и хранилище не нужны. Интеграционные тесты под build tag `integration` эти команды не запускают.
+
+### Интеграционные тесты
+
+Стек должен быть запущен: тесты используют реальные PostgreSQL и S3, а Chat дополнительно обращается к работающему Core API.
+
+```powershell
+docker compose run --rm core-integration-test
+docker compose run --rm chat-integration-test
+```
+
+Ожидается `ok` для пакета `internal/integration` в обоих модулях. Сервисы входят в профиль `test`, портов не публикуют и не заменяют зависимости заглушками; подробности и изоляция данных — в разделах [Интеграционные тесты](#интеграционные-тесты) (Core API) и [Интеграционные тесты](#интеграционные-тесты-1) (Chat).
+
+### Клиент
+
+```powershell
+cd web
+corepack pnpm install --frozen-lockfile --strict-peer-dependencies
+corepack pnpm typecheck
+corepack pnpm lint
+corepack pnpm test
+corepack pnpm build
+corepack pnpm verify:dist
+corepack pnpm verify:secrets
+cd ..
+```
+
+`verify:dist` и `verify:secrets` читают `dist/`, поэтому выполняются после `build`. Без Node.js на хосте те же команды запускаются в сессии закреплённого образа из раздела [Docker без Node.js на хосте](#docker-без-nodejs-на-хосте); для проверки секретов там указывается `--env /repo/.env.example`. Что именно проверяет каждая команда — в разделе [Проверки клиента](#проверки-клиента).
+
+### Конфигурация и OpenSpec
+
+```powershell
+docker compose config --quiet
+openspec validate --all --strict
+```
+
+Обе команды завершаются с кодом 0; `openspec validate` печатает `1 passed`, `config --quiet` не выводит ничего. `config --quiet` проверяет синтаксис Compose и подстановку обязательных переменных, не запуская контейнеры.
 
 ## Инфраструктура
 
