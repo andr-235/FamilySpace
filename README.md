@@ -6,7 +6,7 @@
 
 ## Требования и первичная настройка
 
-Для локального запуска нужны только Docker Desktop и Git. Go, Node и СУБД на хост-машине не устанавливаются: сборка, тесты и запуск выполняются внутри контейнеров.
+Для запуска стека нужны только Docker Desktop и Git: Go и СУБД на хост-машине не устанавливаются, сборка и тесты выполняются внутри контейнеров. Клиент PWA проверяется на хосте (Node.js + Corepack) или в Docker без Node.js на хосте — см. раздел [Клиент PWA](#клиент-pwa-react--typescript).
 
 - Windows 10/11 с включённым WSL 2 (поддерживаемая среда);
 - Docker Desktop с Docker Compose v2 — проверить командой `docker compose version`;
@@ -581,6 +581,196 @@ docker @chatCurl --silent --show-error --include http://chat:8080/v1/status # с
 - Функциональности переписки нет: нет доменных таблиц, отправки и чтения сообщений, аутентификации. Служебные эндпоинты — единственный контракт сервиса на этом этапе.
 - Проверки через gateway для Chat перенесены в задачи 8.1–8.2 и не считаются выполненными здесь.
 
+## Клиент PWA (React + TypeScript)
+
+Клиент FamilySpace — отдельное приложение в `web/` на React 19, TypeScript 7 и Vite 7 с PWA-плагином. Ему не нужны запущенные Core API, Chat и PostgreSQL: проверка типов, линтер, тесты и сборка работают автономно. Gateway ещё нет (задачи 8.1–8.3), поэтому клиент запускается dev- или preview-сервером Vite, а реальные ответы `/api/v1/*` и `/chat/v1/*` через общий адрес пока не приходят.
+
+### Требования
+
+Проверено на Windows с Node.js `v24.22.3` и Corepack `0.36.0`; полный список версий — в разделе [Версии](#версии).
+
+| Компонент | Версия | Откуда берётся |
+| --- | --- | --- |
+| Node.js | `24.22.3` | хост или закреплённый образ |
+| Corepack | `0.36.0` | входит в Node.js |
+| pnpm | `12.21.0` | Corepack по `packageManager` в `web/package.json` |
+| TypeScript (компилятор) | `7.0.2` | `@typescript/native` |
+| TypeScript (API для ESLint) | пакет `6.0.2`, компилятор `6.0.3` | `@typescript/typescript6` |
+| Vite | `7.3.8` | `web/package.json` |
+| React / React DOM | `19.3.1` | `web/package.json` |
+
+Две версии TypeScript — временная, но обязательная схема. `pnpm typecheck` и `pnpm build` запускают `tsc` 7.0.2 из пакета `@typescript/native`. Пакет с именем `typescript` — алиас `npm:@typescript/typescript6@6.0.2`: его JS API 6 нужен `typescript-eslint` 8.73, который ещё не поддерживает API TypeScript 7 и с TS 7 завершается ошибкой `typescript-eslint does not support TS 7.0`. Условие упрощения зафиксировано в `design.md`: после официальной поддержки TS 7 в `typescript-eslint` алиасы удаляются, и все проверки выполняются на одной версии.
+
+Работать можно двумя способами:
+
+1. **На хосте** — Node.js 24.22.3 и Corepack; pnpm глобально не устанавливается.
+2. **В Docker** — закреплённый `node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54` (та же версия, что в разделе [Версии](#версии)); Node.js на хосте не нужен. Каталог `web/` монтируется только на чтение, Linux-зависимости остаются в контейнере и не попадают на хост.
+
+### Установка
+
+Из корня репозитория:
+
+```powershell
+cd web
+corepack pnpm install --frozen-lockfile --strict-peer-dependencies
+```
+
+`packageManager` в `web/package.json` фиксирует pnpm `12.21.0`; Corepack скачивает именно её. `--frozen-lockfile` запрещает менять `pnpm-lock.yaml`, `--strict-peer-dependencies` превращает конфликт peer-зависимостей в ошибку. Политики pnpm 12 (`minimumReleaseAge`, `strictDepBuilds`, `allowBuilds` в `web/pnpm-workspace.yaml`) не отключаются: удалять lock-файл, обновлять версии и ослаблять проверки безопасности не нужно. Возврат в корень — `cd ..`.
+
+### Проверки клиента
+
+Все команды выполняются в `web/`:
+
+```powershell
+corepack pnpm typecheck
+corepack pnpm lint
+corepack pnpm test
+corepack pnpm build
+corepack pnpm verify:dist
+corepack pnpm verify:secrets
+```
+
+| Команда | Что проверяет |
+| --- | --- |
+| `typecheck` | `tsc -b` на TypeScript 7.0.2: типы приложения и конфигурации Vite, без запуска backend |
+| `lint` | ESLint 10 и `typescript-eslint` 8.73 на API TypeScript 6 |
+| `test` | Vitest 5 и Testing Library: 75 тестов клиента API, парсера, экрана состояния и PWA |
+| `build` | `tsc -b && vite build`: production-сборка в `web/dist` с манифестом и service worker |
+| `verify:dist` | 48 проверок собранной PWA: манифест, иконки, `sw.js`, precache, denylist, отсутствие API в кэше |
+| `verify:secrets` | поиск значений известных серверных переменных и 17 маркеров конфигурации в `dist/`; значения не печатаются |
+
+`verify:dist` и `verify:secrets` осмысленны только после `build`: они читают `dist/`. `verify:secrets` берёт значения из локального `.env` и `.env.example`; если `.env` отсутствует, для него выводится `SKIP`, а `.env.example` проверяется всегда. Совпадения выводятся именами переменных и файлов, без значений.
+
+#### Docker без Node.js на хосте
+
+Из корня репозитория откройте сессию в закреплённом образе:
+
+```powershell
+docker run --rm -it -v "${PWD}:/repo:ro" `
+  -p 127.0.0.1:5173:5173 -p 127.0.0.1:4173:4173 `
+  -w /work `
+  node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 `
+  sh
+```
+
+Внутри контейнера подготовьте рабочую копию без хостовых `node_modules` и `dist` и установите зависимости:
+
+```sh
+mkdir -p /work
+cd /repo/web && tar --exclude=node_modules --exclude=dist -cf - . | (cd /work && tar -xf -)
+cd /work
+corepack pnpm install --frozen-lockfile --strict-peer-dependencies
+```
+
+Дальше выполняются те же шесть команд (`typecheck`, `lint`, `test`, `build`, `verify:dist`, `verify:secrets`). Для проверки секретов укажите файл из смонтированного репозитория, потому что локальный `.env` в контейнер намеренно не копируется:
+
+```sh
+corepack pnpm verify:secrets --env /repo/.env.example
+```
+
+Dev- и preview-серверы в контейнере публикуют порт на хост; см. ниже. Выход из сессии (`exit`) удаляет контейнер вместе с `/work`, каталог `web/` на хосте не изменяется.
+
+### Dev-режим
+
+```powershell
+corepack pnpm dev
+```
+
+Vite 7.3.8 отвечает на <http://localhost:5173/> (порт по умолчанию). Остановка — `Ctrl+C`.
+
+- Регистрация service worker в dev-режиме отключена (`devOptions.enabled: false`), а `main.tsx` вызывает `registerSW` только в production-сборке. Манифест в dev-страницу не внедряется, service worker не регистрируется.
+- Клиент запрашивает относительные пути `/api/v1/status` и `/chat/v1/status` на том же origin.
+- Gateway ещё нет, поэтому dev-сервер не проксирует эти пути: на запрос с `Accept: application/json` он отвечает `404`, и экран показывает «Сервис недоступен: HTTP 404». Это не отказ Core API или Chat — их ответы через общий адрес пока недоступны.
+- Постоянный прокси и профиль `dev` в Compose появятся в задаче 8.3; в текущей задаче они не создаются.
+
+В Docker-сессии из предыдущего раздела dev-сервер запускается с публикацией порта:
+
+```sh
+corepack pnpm dev --host 0.0.0.0 --port 5173 --strictPort
+```
+
+и открывается на хосте по тому же адресу <http://localhost:5173/>.
+
+### Production-сборка и preview
+
+```powershell
+corepack pnpm build
+corepack pnpm preview
+```
+
+`build` создаёт `web/dist`; `preview` отдаёт эту сборку на <http://localhost:4173/> (порт по умолчанию), остановка — `Ctrl+C`. **Vite preview — только проверка собранного клиента, а не production gateway проекта:** он не проксирует `/api` и `/chat` и не заменяет Caddy из задачи 8.1.
+
+После сборки в `dist/` находятся `index.html`, `manifest.webmanifest`, `sw.js`, Workbox-модуль, иконки `icons/familyspace-192.png`, `icons/familyspace-512.png`, `icons/familyspace-maskable-512.png` и `assets/*.js`/`assets/*.css`. Их наличие, размеры иконок, поля манифеста и содержимое precache проверяет `corepack pnpm verify:dist`.
+
+В Docker-сессии:
+
+```sh
+corepack pnpm build
+corepack pnpm preview --host 0.0.0.0 --port 4173 --strictPort
+```
+
+и <http://localhost:4173/> на хосте.
+
+### Service worker
+
+- Регистрация выполняется только в production-сборке; в dev её нет.
+- Стратегия — `generateSW` (`vite-plugin-pwa` 2.0.0), тип обновления — `autoUpdate`: новая версия оболочки применяется без ручной очистки кэша.
+- В precache попадает оболочка: `index.html`, JS и CSS, манифест и иконки — 9 записей. Внешних адресов в precache нет.
+- Runtime-кэширования ответов API нет (`runtimeCaching: []`): запросы к `/api` и `/chat` не кэшируются ни одной стратегией.
+- `navigateFallbackDenylist` исключает `/api` и `/chat` из SPA-fallback, поэтому неизвестный путь API не получает HTML-оболочку.
+- Без сети оболочка открывается из precache, а блоки состояния показывают «Сервис недоступен»: запросы к API завершаются сетевой ошибкой, а не закэшированным ответом.
+
+#### Сброс service worker и кэша
+
+Безопасная процедура в Chrome или Edge:
+
+1. Открыть приложение и DevTools (`F12`).
+2. Перейти в **Application → Service Workers**.
+3. Найти регистрацию для нужного origin (например, `http://localhost:4173`) и нажать **Unregister**.
+4. Если нужен полный сброс, открыть **Application → Storage** и нажать **Clear site data**.
+5. Перезагрузить страницу и убедиться, что регистрация создана заново.
+
+**Clear site data удаляет все данные этого origin** — кэш, storage и другие записи приложения, а не только service worker. Применять только когда это действительно нужно.
+
+Обычная перезагрузка, включая жёсткую (`Ctrl+F5` / hard reload), не гарантирует удаления регистрации service worker и CacheStorage: она обходит HTTP-кэш, но не снимает регистрацию. Проверено на production-сборке: после hard reload регистрация `/sw.js` осталась, после **Unregister** исчезла, **Clear site data** очистил и регистрацию, и CacheStorage, а после перезагрузки создалась новая регистрация с precache.
+
+### Публичная конфигурация API
+
+| Переменная | Значение по умолчанию | Назначение |
+| --- | --- | --- |
+| `VITE_CORE_API_PREFIX` | `/api/v1` | базовый путь Core API |
+| `VITE_CHAT_API_PREFIX` | `/chat/v1` | базовый путь Chat |
+
+Адрес запроса — `<prefix>/status`. Значения читаются при сборке (`loadEnv` в `vite.config.ts`) и подставляются в JS: смена переменной не влияет на уже собранный `dist/` и не применяется при запуске контейнера — нужна новая сборка. Переменные публичные и попадают в бандл; серверные секреты (`POSTGRES_*`, DSN, `S3_*`) через `VITE_*` не передаются и не должны передаваться.
+
+Значение должно быть относительным путём от корня (`/...`). Абсолютный URL, `//host`, `..`, `?`, `#`, пробелы и пустая строка останавливают сборку с сообщением, называющим переменную. Пример изменения для проверки:
+
+```powershell
+$env:VITE_CORE_API_PREFIX = "/test-core/v1"
+corepack pnpm build
+Remove-Item Env:VITE_CORE_API_PREFIX
+```
+
+Denylist service worker покрывает только `/api` и `/chat`: custom-префиксы вне этих путей (например, `/test-core/v1`) в офлайне получают HTML-оболочку, а маршрутизация к реальному сервису появится только с gateway. Произвольная маршрутизация без gateway не поддерживается.
+
+### Диагностика клиента
+
+| Симптом | Проверка или действие |
+| --- | --- |
+| Не устанавливаются зависимости | Сверить Node.js 24.22.3, Corepack и pnpm 12.21.0 (`corepack pnpm --version` в `web/`), наличие `pnpm-lock.yaml`; `--frozen-lockfile` не должен требовать обновления lock. Политики pnpm не отключать |
+| Ошибка TypeScript | Проверить согласованную схему: `tsc` 7.0.2 из `@typescript/native` для `typecheck` и `build`, API TypeScript 6 для `typescript-eslint`. Ошибка `typescript-eslint does not support TS 7.0` означает, что пакеты перепутаны местами |
+| API недоступен в dev | Ожидаемо без gateway: Vite отвечает `404` на `/api/v1/*` и `/chat/v1/*`. Не считать это отказом backend |
+| После сборки старая версия UI | Проверить обновление service worker и кэш по процедуре сброса выше; выполнить `build` заново и `verify:dist` |
+| Проблемы PWA | Выполнить `corepack pnpm build`, затем `corepack pnpm verify:dist`: манифест, иконки, `sw.js`, precache |
+| Подозрение на утечку секретов | Выполнить `corepack pnpm build`, затем `corepack pnpm verify:secrets`; при необходимости указать `--env <файл>`. Значения переменных не печатать |
+
+### Ограничения
+
+- Gateway отсутствует (задачи 8.1–8.3): `/api/v1/*` и `/chat/v1/*` через общий адрес не отвечают, dev- и preview-серверы не заменяют Caddy.
+- Профиль `dev` Compose с проксированием появится в 8.3; постоянный прокси в рамках 7.5 не создаётся.
+- Проверка service worker выполнена в headless Chrome 157 на production-сборке; установка PWA на устройство, Lighthouse и проверка на смартфоне не выполнялись.
+- Denylist покрывает только `/api` и `/chat`, поэтому custom-префиксы вне них не защищены от офлайн-подмены оболочкой.
+
 ## Версии
 
 Версии зафиксированы точными тегами и digest; запуск на непроверенной платформе не гарантируется (проверено на Windows/amd64).
@@ -607,7 +797,7 @@ docker @chatCurl --silent --show-error --include http://chat:8080/v1/status # с
 | Testing Library | `@testing-library/react` `16.3.3`, `@testing-library/dom` `10.4.2` | фиксируется в `web/pnpm-lock.yaml` |
 | jsdom | `31.0.1` | фиксируется в `web/pnpm-lock.yaml` |
 
-Node.js и pnpm на хост-машине не требуются: клиент устанавливается, проверяется и собирается в контейнере `node:24.22.3-bookworm-slim`, а pnpm запускается через Corepack по `packageManager` из `web/package.json`.
+Node.js и pnpm для запуска стека не требуются: клиент устанавливается, проверяется и собирается в контейнере `node:24.22.3-bookworm-slim`, а pnpm запускается через Corepack по `packageManager` из `web/package.json`. Работа на хосте с Node.js 24.22.3 и Corepack поддерживается и описана в разделе [Клиент PWA](#клиент-pwa-react--typescript).
 
 ## Документация
 
