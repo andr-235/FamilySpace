@@ -15,23 +15,62 @@ body {
 }
 
 .app {
-  max-width: 40rem;
+  max-width: 52rem;
   margin: 0 auto;
-  padding: 4rem 1.5rem;
+  padding: 3rem 1.5rem;
+}
+
+.app-header {
+  margin-bottom: 2rem;
 }
 
 .app h1 {
-  margin: 0 0 0.5rem;
+  margin: 0 0 0.25rem;
   font-size: 2rem;
 }
 
 .app-subtitle {
-  margin: 0 0 1.5rem;
-  font-weight: 600;
+  margin: 0;
   color: #3e4c59;
 }
 
-.app-note {
-  margin: 0;
+.service-grid {
+  display: grid;
+  gap: 1.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+}
+
+.service-panel {
+  padding: 1.25rem 1.5rem;
+  border: 1px solid #cbd2d9;
+  border-radius: 0.5rem;
+  background-color: #ffffff;
+}
+
+.service-panel__title {
+  margin: 0 0 0.75rem;
+  font-size: 1.25rem;
+}
+
+.service-state {
+  margin: 0 0 0.5rem;
+  font-weight: 600;
+}
+
+.service-version {
+  margin: 0 0 0.75rem;
   color: #52606d;
+}
+
+.service-reason {
+  margin: 0 0 0.75rem;
+}
+
+.service-checks {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+
+.service-check {
+  color: #3e4c59;
 }

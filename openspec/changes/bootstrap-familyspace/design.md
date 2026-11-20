@@ -220,7 +220,7 @@ Vite + React + TypeScript, pnpm с `packageManager`, `pnpm-lock.yaml` и `pnpm-w
 
 Критично для маршрутизации: `navigateFallback` указывает на `index.html`, а `navigateFallbackDenylist` исключает `/api/` и `/chat/`. Без этого service worker в офлайне отвечал бы HTML-оболочкой на API-запросы, маскируя ошибку.
 
-Клиент API — тонкий `fetch`-модуль с относительными путями `/api/v1` и `/chat/v1`. Единственный экран — `SystemStatus`: два независимых запроса к `/v1/status`, состояния `loading | ok | degraded | unreachable`. `degraded` — ответ 503 с перечнем непройденных проверок, `unreachable` — сетевой отказ или 502. Роутер и библиотека запросов не добавляются: один экран и два запроса не требуют TanStack Query или React Router.
+Клиент API — тонкий `fetch`-модуль с относительными путями `/api/v1` и `/chat/v1`. Единственный экран — `SystemStatus`: два независимых запроса к `/v1/status`, состояния `loading | ok | degraded | unreachable`. `degraded` — ответ 503 с перечнем непройденных проверок, `unreachable` — сетевой отказ или 502. Роутер и библиотека запросов не добавляются: один экран и два запроса не требуют TanStack Query или React Router. Переход на TanStack Query запланирован отдельным change на этапе, когда появятся несколько экранов, общее серверное состояние и мутации; в bootstrap библиотека не добавляется.
 
 В профиле `dev` Vite проксирует `/api` и `/chat` на `gateway:80`, поэтому dev и production используют одинаковую маршрутизацию и удаление префиксов.
 
