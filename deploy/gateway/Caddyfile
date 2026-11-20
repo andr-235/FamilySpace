@@ -1,0 +1,44 @@
+# Gateway FamilySpace: статика PWA и два внутренних API за одним origin.
+#
+# Внешние префиксы /api и /chat удаляются здесь, поэтому сервисы обслуживают
+# /v1/* и не знают о внешнем контракте. Неизвестный путь под /api или /chat
+# получает JSON 404 от gateway и никогда не попадает в SPA-fallback.
+:80 {
+	encode gzip
+
+	# Core API: /api/v1/info -> /v1/info. Точный /api/v1 тоже уходит в сервис,
+	# поэтому 404 на неизвестный маршрут приходит от него, а не от gateway.
+	@coreApiV1 path /api/v1 /api/v1/*
+	handle @coreApiV1 {
+		uri strip_prefix /api
+		reverse_proxy core-api:8080
+	}
+
+	# Остальные пути /api, включая /api и /api/healthz, — JSON 404 без проксирования.
+	@coreApiOther path /api /api/*
+	handle @coreApiOther {
+		header Content-Type application/json
+		respond `{"code":"not_found","message":"unknown api route"}` 404
+	}
+
+	# Chat: /chat/v1/info -> /v1/info.
+	@chatV1 path /chat/v1 /chat/v1/*
+	handle @chatV1 {
+		uri strip_prefix /chat
+		reverse_proxy chat:8080
+	}
+
+	# Остальные пути /chat, включая /chat и /chat/healthz, — JSON 404 без проксирования.
+	@chatOther path /chat /chat/*
+	handle @chatOther {
+		header Content-Type application/json
+		respond `{"code":"not_found","message":"unknown chat route"}` 404
+	}
+
+	# Только клиентские маршруты: реальные файлы из /srv, остальное — оболочка PWA.
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}

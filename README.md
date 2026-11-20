@@ -583,7 +583,7 @@ docker @chatCurl --silent --show-error --include http://chat:8080/v1/status # с
 
 ## Клиент PWA (React + TypeScript)
 
-Клиент FamilySpace — отдельное приложение в `web/` на React 19, TypeScript 7 и Vite 7 с PWA-плагином. Ему не нужны запущенные Core API, Chat и PostgreSQL: проверка типов, линтер, тесты и сборка работают автономно. Gateway ещё нет (задачи 8.1–8.3), поэтому клиент запускается dev- или preview-сервером Vite, а реальные ответы `/api/v1/*` и `/chat/v1/*` через общий адрес пока не приходят.
+Клиент FamilySpace — отдельное приложение в `web/` на React 19, TypeScript 7 и Vite 7 с PWA-плагином. Ему не нужны запущенные Core API, Chat и PostgreSQL: проверка типов, линтер, тесты и сборка работают автономно. Образ gateway собран в задаче 8.1, но в Compose ещё не подключён (задачи 8.2–8.3), поэтому клиент запускается dev- или preview-сервером Vite, а реальные ответы `/api/v1/*` и `/chat/v1/*` через общий адрес пока не приходят.
 
 ### Требования
 
@@ -766,10 +766,30 @@ Denylist service worker покрывает только `/api` и `/chat`: custo
 
 ### Ограничения
 
-- Gateway отсутствует (задачи 8.1–8.3): `/api/v1/*` и `/chat/v1/*` через общий адрес не отвечают, dev- и preview-серверы не заменяют Caddy.
+- Gateway не подключён к Compose (задачи 8.2–8.3): образ из 8.1 не публикует порт, `/api/v1/*` и `/chat/v1/*` через общий адрес не отвечают, dev- и preview-серверы не заменяют Caddy.
 - Профиль `dev` Compose с проксированием появится в 8.3; постоянный прокси в рамках 7.5 не создаётся.
 - Проверка service worker выполнена в headless Chrome 157 на production-сборке; установка PWA на устройство, Lighthouse и проверка на смартфоне не выполнялись.
 - Denylist покрывает только `/api` и `/chat`, поэтому custom-префиксы вне них не защищены от офлайн-подмены оболочкой.
+
+## Gateway (Caddy)
+
+`deploy/gateway` — production-подобный образ единой точки входа: Caddy 2 отдаёт собранную PWA из `/srv` и проксирует два API. Контекст сборки — корень репозитория, потому что нужны `web/` и `deploy/gateway/Caddyfile`:
+
+```powershell
+docker build -f deploy/gateway/Dockerfile -t familyspace-gateway:task8-1 .
+```
+
+Сборка многоступенчатая. Стадия `node:24.22.3-bookworm-slim` включает Corepack, ставит зависимости строго по `web/pnpm-lock.yaml` (`--frozen-lockfile --strict-peer-dependencies`) и выполняет `pnpm build`. В итоговый образ `caddy:2.11.9` копируются только `dist/` в `/srv` и `Caddyfile`: исходников, `node_modules`, `.env` и инструментов сборки в нём нет. Серверные переменные в сборку не передаются; клиент использует только публичные `VITE_CORE_API_PREFIX` и `VITE_CHAT_API_PREFIX` со значениями по умолчанию `/api/v1` и `/chat/v1`.
+
+Маршруты: `/` и клиентские пути — статика с SPA-fallback на `/index.html`; `/api/v1/*` → `core-api:8080` с удалением `/api`; `/chat/v1/*` → `chat:8080` с удалением `/chat`; остальные пути `/api` и `/chat` — JSON 404 от gateway. Пробы `/healthz` и `/readyz` сервисов наружу не проксируются.
+
+Проверка конфигурации без запуска стека:
+
+```powershell
+docker run --rm -v "${PWD}/deploy/gateway/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+```
+
+Подключение к Compose — задача 8.2: постоянный сервис, публикация только `127.0.0.1:8080`, healthcheck и зависимость от `healthy` Core API и Chat. Профиль `dev` — задача 8.3. До 8.2 `docker compose up` поднимает стек без gateway.
 
 ## Версии
 
@@ -787,6 +807,7 @@ Denylist service worker покрывает только `/api` и `/chat`: custo
 | goose (миграции Chat) | `github.com/pressly/goose/v3 v3.30.1` | фиксируется в `backend/chat/go.sum` |
 | Runtime Go-сервисов и служебных команд | `gcr.io/distroless/static-debian12:nonroot` | `sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab` |
 | Node.js (клиент: установка, проверки, сборка) | `node:24.22.3-bookworm-slim` | `sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54` |
+| Caddy (gateway) | `caddy:2.11.9` | `sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b` |
 | pnpm (клиент) | `12.21.0` в `web/package.json` (`packageManager`) | фиксируется в `web/pnpm-lock.yaml` |
 | React и React DOM | `19.3.1` | фиксируется в `web/pnpm-lock.yaml` |
 | Vite | `7.3.8` | фиксируется в `web/pnpm-lock.yaml` |

@@ -1,0 +1,41 @@
+# Контекст сборки gateway — корень репозитория: нужны web/ и deploy/gateway/Caddyfile.
+# Всё остальное исключается, чтобы в контекст и слои не попали секреты,
+# артефакты хоста и исходники, ненужные для production-образа.
+
+# Git и редакторы
+.git
+.gitignore
+.gitattributes
+.idea
+.vscode
+
+# Секреты и локальная конфигурация окружения
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Артефакты Node/pnpm: зависимости ставятся и сборка выполняется внутри образа
+**/node_modules
+**/dist
+**/dist-ssr
+**/coverage
+**/*.tsbuildinfo
+**/pnpm-debug.log*
+
+# Локальные артефакты сборки и данные
+**/bin
+**/tmp
+**/.cache
+**/*.log
+
+# Не участвуют в сборке gateway
+backend
+tools
+docs
+openspec
+README.md
+PROJECT.md
+STATE.md
+AGENTS.md
+compose.yaml
