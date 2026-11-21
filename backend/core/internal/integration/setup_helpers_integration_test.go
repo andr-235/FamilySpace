@@ -23,6 +23,7 @@ import (
 	"github.com/andr-235/familyspace/core/internal/health"
 	"github.com/andr-235/familyspace/core/internal/httpapi"
 	"github.com/andr-235/familyspace/core/internal/ratelimit"
+	"github.com/andr-235/familyspace/core/internal/recovery"
 	"github.com/andr-235/familyspace/core/internal/session"
 	"github.com/andr-235/familyspace/core/internal/setup"
 )
@@ -60,18 +61,20 @@ func (c *testClock) Advance(duration time.Duration) {
 // setupEnvironment — изолированная схема, реальный PostgreSQL, HTTP-обработчик
 // Core API и клиент с cookie jar.
 type setupEnvironment struct {
-	schema      migratedSchema
-	pool        *pgxpool.Pool
-	server      *httptest.Server
-	client      *http.Client
-	logs        *syncBuffer
-	clock       *testClock
-	limiter     *httpapi.SetupLimiter
-	service     *setup.Service
-	sessions    *session.Service
-	authService *auth.Service
-	issuer      *csrf.Issuer
-	authLimiter *ratelimit.Limiter
+	schema          migratedSchema
+	pool            *pgxpool.Pool
+	server          *httptest.Server
+	client          *http.Client
+	logs            *syncBuffer
+	clock           *testClock
+	limiter         *httpapi.SetupLimiter
+	service         *setup.Service
+	sessions        *session.Service
+	authService     *auth.Service
+	recoveryService *recovery.Service
+	issuer          *csrf.Issuer
+	authLimiter     *ratelimit.Limiter
+	recoveryLimiter *ratelimit.Limiter
 }
 
 // newSetupEnvironment создаёт пустую схему с production-миграциями и поднимает
@@ -151,6 +154,8 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 	sessions := session.NewWithClock(pool, clock.Now)
 	authService := auth.New(pool, sessions)
 	authLimiter := ratelimit.New(httpapi.LoginAttemptLimit, httpapi.LoginAttemptWindow, clock.Now)
+	recoveryService := recovery.New(pool)
+	recoveryLimiter := ratelimit.New(httpapi.RecoveryAttemptLimit, httpapi.RecoveryAttemptWindow, clock.Now)
 	access := httpapi.NewSetupAccess(nil)
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
@@ -171,11 +176,13 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 			Limiter:  limiter,
 		},
 		Auth: &httpapi.AuthDeps{
-			Service:  authService,
-			Sessions: sessions,
-			Issuer:   issuer,
-			Access:   access,
-			Limiter:  authLimiter,
+			Service:         authService,
+			Sessions:        sessions,
+			Issuer:          issuer,
+			Access:          access,
+			Limiter:         authLimiter,
+			Recovery:        recoveryService,
+			RecoveryLimiter: recoveryLimiter,
 		},
 	})
 
@@ -187,18 +194,20 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 	t.Cleanup(server.Close)
 
 	return &setupEnvironment{
-		schema:      schema,
-		pool:        pool,
-		server:      server,
-		client:      &http.Client{Jar: jar, Timeout: 30 * time.Second},
-		logs:        logs,
-		clock:       clock,
-		limiter:     limiter,
-		service:     service,
-		sessions:    sessions,
-		authService: authService,
-		issuer:      issuer,
-		authLimiter: authLimiter,
+		schema:          schema,
+		pool:            pool,
+		server:          server,
+		client:          &http.Client{Jar: jar, Timeout: 30 * time.Second},
+		logs:            logs,
+		clock:           clock,
+		limiter:         limiter,
+		service:         service,
+		sessions:        sessions,
+		authService:     authService,
+		recoveryService: recoveryService,
+		issuer:          issuer,
+		authLimiter:     authLimiter,
+		recoveryLimiter: recoveryLimiter,
 	}
 }
 
@@ -452,6 +461,7 @@ type ownerRow struct {
 	SpaceState       string
 	OwnerMembership  string
 	MembershipID     string
+	AccountID        string
 	MembershipSpace  string
 	Slot             int
 	MembershipState  string
@@ -470,7 +480,7 @@ func (e *setupEnvironment) readOwner(t *testing.T) ownerRow {
 
 	var row ownerRow
 	err := e.schema.conn.QueryRow(ctx, `
-		SELECT s.id, s.state, s.owner_membership_id, m.id, m.space_id, m.slot, m.state,
+		SELECT s.id, s.state, s.owner_membership_id, m.id, a.id, m.space_id, m.slot, m.state,
 		       m.author_alias, a.login, a.display_name, a.state,
 		       a.password_hash, a.password_changed_at,
 		       (SELECT count(*) FROM memberships WHERE state = 'active')
@@ -478,8 +488,8 @@ func (e *setupEnvironment) readOwner(t *testing.T) ownerRow {
 		JOIN memberships m ON m.id = s.owner_membership_id
 		JOIN accounts a ON a.id = m.account_id
 		WHERE s.state <> 'purged'`).Scan(
-		&row.SpaceID, &row.SpaceState, &row.OwnerMembership, &row.MembershipID, &row.MembershipSpace,
-		&row.Slot, &row.MembershipState, &row.AuthorAlias, &row.AccountLogin,
+		&row.SpaceID, &row.SpaceState, &row.OwnerMembership, &row.MembershipID, &row.AccountID,
+		&row.MembershipSpace, &row.Slot, &row.MembershipState, &row.AuthorAlias, &row.AccountLogin,
 		&row.AccountName, &row.AccountState, &row.PasswordHash, &row.PasswordChanged,
 		&row.MembershipsCount,
 	)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/andr-235/familyspace/core/internal/csrf"
 	"github.com/andr-235/familyspace/core/internal/password"
+	"github.com/andr-235/familyspace/core/internal/recovery"
 	"github.com/andr-235/familyspace/core/internal/session"
 	"github.com/andr-235/familyspace/core/internal/setup"
 )
@@ -133,10 +134,20 @@ func (h setupHandlers) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Коды создаются до транзакции и показываются только в этом ответе.
+	// Повторно получить тот же набор нельзя: после настройки мастер отвечает
+	// 404, а перевыпуск создаёт новый набор.
+	codes, err := recovery.GenerateSet()
+	if err != nil {
+		h.internalError(w, err)
+		return
+	}
+
 	result, err := h.deps.Setup.Service.CreateOwner(r.Context(), setup.Owner{
-		Login:        input.Login,
-		DisplayName:  input.DisplayName,
-		PasswordHash: hash,
+		Login:         input.Login,
+		DisplayName:   input.DisplayName,
+		PasswordHash:  hash,
+		RecoveryCodes: codes,
 	})
 	switch {
 	case errors.Is(err, setup.ErrConfigured):
@@ -159,6 +170,9 @@ func (h setupHandlers) create(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusConflict, "setup_conflict", "настройка не выполнена")
 		return
+	case errors.Is(err, recovery.ErrCodeSet):
+		h.internalError(w, err)
+		return
 	case err != nil:
 		h.unavailable(w, err)
 		return
@@ -166,10 +180,15 @@ func (h setupHandlers) create(w http.ResponseWriter, r *http.Request) {
 
 	clearSetupCookie(w, r, csrf.CookieName)
 
-	response := map[string]string{
-		"status":       "configured",
-		"login":        input.Login,
-		"display_name": input.DisplayName,
+	displayCodes := make([]string, 0, len(codes))
+	for _, code := range codes {
+		displayCodes = append(displayCodes, code.Display())
+	}
+	response := map[string]any{
+		"status":         "configured",
+		"login":          input.Login,
+		"display_name":   input.DisplayName,
+		"recovery_codes": displayCodes,
 	}
 	if h.deps.Setup.Sessions == nil {
 		h.deps.Logger.Warn("сервис сессий не сконфигурирован после настройки")
@@ -312,10 +331,17 @@ func requestIsSecure(r *http.Request) bool {
 }
 
 func setSetupCookie(w http.ResponseWriter, r *http.Request, name, value string, maxAge int) {
+	setCookieWithPath(w, r, name, value, "/", maxAge)
+}
+
+// setCookieWithPath задаёт общие атрибуты защищённой cookie. Path задаётся
+// вызывающим кодом: recovery grant использует тот же Path=/, что и остальные
+// cookie, потому что gateway удаляет внешний префикс /api.
+func setCookieWithPath(w http.ResponseWriter, r *http.Request, name, value, path string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    value,
-		Path:     "/",
+		Path:     path,
 		MaxAge:   maxAge,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,

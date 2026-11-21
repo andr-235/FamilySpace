@@ -4,13 +4,16 @@ package integration
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/andr-235/familyspace/core/internal/auth"
 	"github.com/andr-235/familyspace/core/internal/password"
 )
 
@@ -245,6 +248,104 @@ func TestAccountWithoutMembershipLoginIsExportOnly(t *testing.T) {
 	}
 	if me := env.meAs(t, client); me.Status != http.StatusOK || me.json(t)["scope"] != "export_only" {
 		t.Fatalf("/v1/me без членства: %d %s", me.Status, me.string(t))
+	}
+}
+
+// TestLoginDoesNotSurviveConcurrentPasswordChange проверяет, что вход,
+// прочитавший старый хеш пароля, не создаёт сессию после смены пароля.
+//
+// Транзакция удерживает строку аккаунта и таблицу sessions, но не фиксирует
+// новый хеш. Вход обязан увидеть старый зафиксированный хеш, проверить пароль
+// и заблокироваться на строке аккаунта до commit. Если он доходит до INSERT
+// sessions, блокировка аккаунта не удерживается и сессия переживёт отзыв.
+func TestLoginDoesNotSurviveConcurrentPasswordChange(t *testing.T) {
+	env := newSetupEnvironment(t)
+	env.performSetup(t, setupTestLogin, setupTestName, setupTestPassword)
+	before := env.sessionCount(t)
+	owner := env.readOwner(t)
+
+	nextHash, err := password.Hash("replacement password value")
+	if err != nil {
+		t.Fatalf("password.Hash() вернул ошибку: %v", err)
+	}
+
+	ctx := testContext(t)
+	tx, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("не удалось начать транзакцию смены пароля: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatalf("не удалось заблокировать sessions: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE accounts
+		SET password_hash = $2, password_changed_at = now()
+		WHERE id = $1`, owner.AccountID, nextHash,
+	); err != nil {
+		t.Fatalf("не удалось обновить пароль в транзакции: %v", err)
+	}
+
+	loginCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := env.authService.Login(loginCtx, owner.AccountLogin, setupTestPassword)
+		result <- err
+	}()
+
+	// pg_locks не показывает, на каком ресурсе ждёт backend, поэтому ожидание
+	// распознаётся по тексту запроса в pg_stat_activity: вход обязан ждать на
+	// блокирующем чтении строки аккаунта, а не на вставке сессии.
+	waitingFor := func(fragment string) int {
+		var count int
+		if err := env.schema.conn.QueryRow(ctx, `
+			SELECT count(*)
+			FROM pg_stat_activity
+			WHERE datname = current_database()
+			  AND pid <> pg_backend_pid()
+			  AND state = 'active'
+			  AND wait_event_type = 'Lock'
+			  AND query LIKE $1`, fragment).Scan(&count); err != nil {
+			t.Fatalf("не удалось прочитать pg_stat_activity: %v", err)
+		}
+		return count
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		select {
+		case err := <-result:
+			t.Fatalf("вход завершился до commit смены пароля: %v", err)
+		default:
+		}
+		if waitingFor("%FOR SHARE OF a%") > 0 {
+			break
+		}
+		if waitingFor("%INSERT INTO sessions%") > 0 {
+			t.Fatal("вход дошёл до INSERT sessions, не удержав блокировку аккаунта")
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("вход не встал в ожидание блокировки строки аккаунта")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("не удалось зафиксировать смену пароля: %v", err)
+	}
+
+	select {
+	case err := <-result:
+		if !errors.Is(err, auth.ErrInvalidCredentials) {
+			t.Fatalf("вход вернул %v, ожидался ErrInvalidCredentials", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("вход не завершился после commit смены пароля")
+	}
+
+	if after := env.sessionCount(t); after != before {
+		t.Fatalf("неуспешный вход создал сессию: было %d, стало %d", before, after)
 	}
 }
 

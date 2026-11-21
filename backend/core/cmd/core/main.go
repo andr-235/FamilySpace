@@ -25,6 +25,7 @@ import (
 	"github.com/andr-235/familyspace/core/internal/httpapi"
 	"github.com/andr-235/familyspace/core/internal/migrate"
 	"github.com/andr-235/familyspace/core/internal/ratelimit"
+	"github.com/andr-235/familyspace/core/internal/recovery"
 	"github.com/andr-235/familyspace/core/internal/server"
 	"github.com/andr-235/familyspace/core/internal/session"
 	"github.com/andr-235/familyspace/core/internal/setup"
@@ -60,6 +61,8 @@ func run(args []string) int {
 		return runMigrate(args[1:])
 	case "healthcheck":
 		return runHealthcheck(args[1:])
+	case "owner-recover":
+		return runOwnerRecover(args[1:])
 	default:
 		usage()
 		return 2
@@ -139,6 +142,9 @@ func runServe() int {
 			Access:   access,
 			Limiter: ratelimit.New(
 				httpapi.LoginAttemptLimit, httpapi.LoginAttemptWindow, time.Now),
+			Recovery: recovery.New(db.Pool()),
+			RecoveryLimiter: ratelimit.New(
+				httpapi.RecoveryAttemptLimit, httpapi.RecoveryAttemptWindow, time.Now),
 		},
 	})
 
@@ -252,5 +258,5 @@ func runHealthcheck(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "использование: core <serve|migrate|healthcheck> [параметры]")
+	fmt.Fprintln(os.Stderr, "использование: core <serve|migrate|healthcheck|owner-recover> [параметры]")
 }

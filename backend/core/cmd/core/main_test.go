@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -105,6 +108,55 @@ func TestLoadServeConfigRejectsInvalidEndpoint(t *testing.T) {
 		t.Fatal("loadServeConfig() принял endpoint без схемы")
 	} else if !strings.Contains(err.Error(), "S3_ENDPOINT") {
 		t.Fatalf("ошибка не называет параметр: %q", err)
+	}
+}
+
+// TestOwnerRecoverRejectsArguments проверяет, что пароль нельзя передать
+// аргументом командной строки: команда с аргументами завершается до чтения
+// конфигурации и не выполняет операцию.
+func TestOwnerRecoverRejectsArguments(t *testing.T) {
+	t.Parallel()
+
+	if code := runOwnerRecover([]string{"--password", "secret"}); code != 2 {
+		t.Fatalf("код возврата %d, ожидался 2", code)
+	}
+}
+
+// TestReadConfirmedPasswordFromPipe проверяет неинтерактивный ввод без эха:
+// строка читается из stdin, завершающий перевод строки отбрасывается, а
+// несовпадение подтверждения отклоняется.
+func TestReadConfirmedPasswordFromPipe(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "password.txt")
+	if err := os.WriteFile(path, []byte("correct horse battery staple\ncorrect horse battery staple\n"), 0o600); err != nil {
+		t.Fatalf("не удалось создать временный ввод: %v", err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("не удалось открыть временный ввод: %v", err)
+	}
+	defer file.Close()
+
+	value, err := readConfirmedPassword(newPasswordInput(file, io.Discard))
+	if err != nil {
+		t.Fatalf("readConfirmedPassword() вернул ошибку: %v", err)
+	}
+	if value != "correct horse battery staple" {
+		t.Fatal("пароль прочитан неверно")
+	}
+
+	mismatch := filepath.Join(t.TempDir(), "mismatch.txt")
+	if err := os.WriteFile(mismatch, []byte("first password value\nsecond password value\n"), 0o600); err != nil {
+		t.Fatalf("не удалось создать временный ввод: %v", err)
+	}
+	file2, err := os.Open(mismatch)
+	if err != nil {
+		t.Fatalf("не удалось открыть временный ввод: %v", err)
+	}
+	defer file2.Close()
+	if _, err := readConfirmedPassword(newPasswordInput(file2, io.Discard)); err == nil {
+		t.Fatal("несовпадающие пароли приняты")
 	}
 }
 

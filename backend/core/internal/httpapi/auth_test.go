@@ -34,6 +34,9 @@ func TestAuthRoutesMethodNotAllowed(t *testing.T) {
 		{method: http.MethodGet, path: "/v1/auth/login", allow: http.MethodPost},
 		{method: http.MethodGet, path: "/v1/auth/logout", allow: http.MethodPost},
 		{method: http.MethodGet, path: "/v1/auth/password", allow: http.MethodPost},
+		{method: http.MethodGet, path: "/v1/auth/recovery/verify", allow: http.MethodPost},
+		{method: http.MethodGet, path: "/v1/auth/recovery/password", allow: http.MethodPost},
+		{method: http.MethodGet, path: "/v1/auth/recovery-codes/reissue", allow: http.MethodPost},
 		{method: http.MethodPost, path: "/v1/me", allow: http.MethodGet},
 	}
 
@@ -68,7 +71,13 @@ func TestAuthRoutesWithoutDepsAre404(t *testing.T) {
 	}{
 		{method: http.MethodGet, path: "/v1/auth/csrf"},
 		{method: http.MethodPost, path: "/v1/auth/login"},
+		{method: http.MethodPost, path: "/v1/auth/recovery/verify"},
+		{method: http.MethodPost, path: "/v1/auth/recovery/password"},
+		{method: http.MethodPost, path: "/v1/auth/recovery-codes/reissue"},
 		{method: http.MethodGet, path: "/v1/me"},
+		// owner-recover существует только как локальная команда.
+		{method: http.MethodPost, path: "/v1/owner-recover"},
+		{method: http.MethodPost, path: "/v1/auth/owner-recover"},
 	} {
 		recorder := doRequest(handler, test.method, test.path, nil)
 		if recorder.Code != http.StatusNotFound {

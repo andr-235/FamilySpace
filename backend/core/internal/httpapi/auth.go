@@ -15,6 +15,7 @@ import (
 	"github.com/andr-235/familyspace/core/internal/csrf"
 	"github.com/andr-235/familyspace/core/internal/password"
 	"github.com/andr-235/familyspace/core/internal/ratelimit"
+	"github.com/andr-235/familyspace/core/internal/recovery"
 	"github.com/andr-235/familyspace/core/internal/session"
 )
 
@@ -28,8 +29,8 @@ const (
 	LoginAttemptLimit  = 10
 	LoginAttemptWindow = 15 * time.Minute
 
-	// RecoveryAttemptLimit и RecoveryAttemptWindow подготовлены для
-	// маршрутов восстановления раздела 4. Сами маршруты ещё не реализованы.
+	// RecoveryAttemptLimit и RecoveryAttemptWindow — лимит проверки
+	// резервного кода: 5 попыток за 15 минут на адрес прямого соединения.
 	RecoveryAttemptLimit  = 5
 	RecoveryAttemptWindow = 15 * time.Minute
 )
@@ -41,6 +42,10 @@ type AuthDeps struct {
 	Issuer   *csrf.Issuer
 	Access   SetupAccess
 	Limiter  *ratelimit.Limiter
+	// Recovery включает маршруты восстановления раздела 4. nil означает, что
+	// они отвечают 503, как и при отсутствии зависимости.
+	Recovery        *recovery.Service
+	RecoveryLimiter *ratelimit.Limiter
 }
 
 // registerAuthRoutes добавляет маршруты раздела 3 и JSON 405 для остальных
@@ -52,12 +57,18 @@ func registerAuthRoutes(mux *http.ServeMux, deps Deps) {
 	mux.HandleFunc("POST /v1/auth/login", handlers.login)
 	mux.HandleFunc("POST /v1/auth/logout", handlers.logout)
 	mux.HandleFunc("POST /v1/auth/password", handlers.changePassword)
+	mux.HandleFunc("POST /v1/auth/recovery/verify", handlers.recoveryVerify)
+	mux.HandleFunc("POST /v1/auth/recovery/password", handlers.recoveryPassword)
+	mux.HandleFunc("POST /v1/auth/recovery-codes/reissue", handlers.reissueRecoveryCodes)
 	mux.HandleFunc("GET /v1/me", handlers.me)
 
 	mux.HandleFunc("/v1/auth/csrf", setupMethodNotAllowed(http.MethodGet))
 	mux.HandleFunc("/v1/auth/login", setupMethodNotAllowed(http.MethodPost))
 	mux.HandleFunc("/v1/auth/logout", setupMethodNotAllowed(http.MethodPost))
 	mux.HandleFunc("/v1/auth/password", setupMethodNotAllowed(http.MethodPost))
+	mux.HandleFunc("/v1/auth/recovery/verify", setupMethodNotAllowed(http.MethodPost))
+	mux.HandleFunc("/v1/auth/recovery/password", setupMethodNotAllowed(http.MethodPost))
+	mux.HandleFunc("/v1/auth/recovery-codes/reissue", setupMethodNotAllowed(http.MethodPost))
 	mux.HandleFunc("/v1/me", setupMethodNotAllowed(http.MethodGet))
 }
 
@@ -406,6 +417,9 @@ type spacePayload struct {
 }
 
 type loginResponse struct {
+	// Status заполняется только завершением восстановления; обычный вход его
+	// не возвращает.
+	Status     string             `json:"status,omitempty"`
 	CSRFToken  string             `json:"csrf_token"`
 	Account    accountPayload     `json:"account"`
 	Scope      string             `json:"scope"`

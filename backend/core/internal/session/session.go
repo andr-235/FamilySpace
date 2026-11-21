@@ -46,6 +46,7 @@ const (
 	RevokedLogout            = "logout"
 	RevokedPasswordChange    = "password_change"
 	RevokedRecoveryCode      = "recovery_code"
+	RevokedRecoveryPassword  = "recovery_password"
 	RevokedMembershipEnded   = "membership_ended"
 	RevokedOwnershipTransfer = "ownership_transfer"
 	RevokedSpaceDeletion     = "space_deletion"
@@ -124,6 +125,22 @@ func (s *Service) Now() time.Time {
 
 // Issue создаёт новую сессию, не переиспользуя прежний токен.
 func (s *Service) Issue(ctx context.Context, accountID, scope string) (Tokens, error) {
+	return s.issue(ctx, s.pool, accountID, scope)
+}
+
+// IssueTx создаёт сессию в транзакции вызывающего кода. Вход использует его,
+// чтобы удерживать блокировку строки аккаунта до вставки сессии: конкурентная
+// смена пароля не сможет отозвать сессию, которой ещё не было.
+func (s *Service) IssueTx(ctx context.Context, tx pgx.Tx, accountID, scope string) (Tokens, error) {
+	return s.issue(ctx, tx, accountID, scope)
+}
+
+// rowQuerier — общая часть pgxpool.Pool и pgx.Tx, нужная для вставки сессии.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (s *Service) issue(ctx context.Context, db rowQuerier, accountID, scope string) (Tokens, error) {
 	if scope != ScopeFull && scope != ScopeExportOnly {
 		return Tokens{}, errors.New("недопустимый scope сессии")
 	}
@@ -141,7 +158,7 @@ func (s *Service) Issue(ctx context.Context, accountID, scope string) (Tokens, e
 	absolute := now.Add(AbsoluteTimeout)
 
 	var id string
-	err = s.pool.QueryRow(ctx, `
+	err = db.QueryRow(ctx, `
 		INSERT INTO sessions (account_id, token_hash, csrf_token_hash, scope,
 		                      created_at, last_seen_at, absolute_expires_at)
 		VALUES ($1, $2, $3, $4, $5, $5, $6)

@@ -7,6 +7,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/andr-235/familyspace/core/internal/recovery"
 )
 
 var (
@@ -29,11 +31,14 @@ func uniqueViolationConstraint(err error) (string, bool) {
 	return "", false
 }
 
-// Owner — проверенные данные владельца и готовый хеш пароля.
+// Owner — проверенные данные владельца, готовый хеш пароля и полный набор
+// резервных кодов. Исходные коды существуют только в ответе мастеру: в базе
+// сохраняются их SHA-256.
 type Owner struct {
-	Login        string
-	DisplayName  string
-	PasswordHash []byte
+	Login         string
+	DisplayName   string
+	PasswordHash  []byte
+	RecoveryCodes []recovery.Code
 }
 
 // Result — идентификаторы созданных строк.
@@ -84,6 +89,9 @@ func (s *Service) CreateOwner(ctx context.Context, owner Owner) (Result, error) 
 	if configured {
 		return Result{}, ErrConfigured
 	}
+	if len(owner.RecoveryCodes) != recovery.CodeCount {
+		return Result{}, recovery.ErrCodeSet
+	}
 
 	var result Result
 	err = tx.QueryRow(ctx, `
@@ -114,6 +122,15 @@ func (s *Service) CreateOwner(ctx context.Context, owner Owner) (Result, error) 
 		`UPDATE spaces SET owner_membership_id = $2 WHERE id = $1`,
 		result.SpaceID, result.MembershipID,
 	); err != nil {
+		return Result{}, classify(err)
+	}
+
+	// Набор кодов записывается в той же транзакции: при сбое не остаётся ни
+	// аккаунта без кодов, ни частично записанного набора.
+	if err := recovery.InsertCodes(ctx, tx, result.AccountID, owner.RecoveryCodes); err != nil {
+		if errors.Is(err, recovery.ErrCodeSet) {
+			return Result{}, err
+		}
 		return Result{}, classify(err)
 	}
 

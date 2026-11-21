@@ -7,6 +7,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -55,6 +56,12 @@ func New(pool *pgxpool.Pool, sessions *session.Service) *Service {
 //
 // Для аккаунта в pending_deletion или без действующего членства выдаётся
 // только export_only. Сессия не создаётся ни при одном отказе.
+//
+// Пароль проверяется до транзакции, затем строка аккаунта блокируется FOR SHARE
+// и хеш сверяется повторно. Смена пароля и owner-recover блокируют ту же строку
+// FOR UPDATE, поэтому вход, прочитавший старый хеш, не может создать сессию
+// после отзыва: он либо ждёт смену пароля и видит новый хеш, либо завершает
+// вставку сессии раньше, и отзыв гасит её.
 func (s *Service) Login(ctx context.Context, login, secret string) (LoginResult, error) {
 	normalized, valid := account.NormalizeLogin(login)
 	if !valid {
@@ -63,21 +70,15 @@ func (s *Service) Login(ctx context.Context, login, secret string) (LoginResult,
 	}
 
 	var (
-		accountID    string
-		storedHash   []byte
-		accountState string
-		membershipID string
-		spaceState   string
+		accountID  string
+		storedHash []byte
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT a.id, a.password_hash, a.state,
-		       coalesce(m.id::text, ''), coalesce(sp.state, '')
-		FROM accounts a
-		LEFT JOIN memberships m ON m.account_id = a.id AND m.state = 'active'
-		LEFT JOIN spaces sp ON sp.id = m.space_id AND sp.state <> 'purged'
-		WHERE a.login = $1`,
+		SELECT id, password_hash
+		FROM accounts
+		WHERE login = $1`,
 		normalized,
-	).Scan(&accountID, &storedHash, &accountState, &membershipID, &spaceState)
+	).Scan(&accountID, &storedHash)
 	if errors.Is(err, pgx.ErrNoRows) {
 		verifyDummy(secret)
 		return LoginResult{}, ErrInvalidCredentials
@@ -88,6 +89,41 @@ func (s *Service) Login(ctx context.Context, login, secret string) (LoginResult,
 
 	ok, err := password.Verify(secret, storedHash)
 	if err != nil || !ok {
+		return LoginResult{}, ErrInvalidCredentials
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return LoginResult{}, unavailable(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		currentHash  []byte
+		accountState string
+		membershipID string
+		spaceState   string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT a.password_hash, a.state,
+		       coalesce(m.id::text, ''), coalesce(sp.state, '')
+		FROM accounts a
+		LEFT JOIN memberships m ON m.account_id = a.id AND m.state = 'active'
+		LEFT JOIN spaces sp ON sp.id = m.space_id AND sp.state <> 'purged'
+		WHERE a.id = $1
+		FOR SHARE OF a`,
+		accountID,
+	).Scan(&currentHash, &accountState, &membershipID, &spaceState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return LoginResult{}, ErrInvalidCredentials
+	}
+	if err != nil {
+		return LoginResult{}, unavailable(err)
+	}
+	// Пока пароль проверялся, его могли изменить. Отзыв сессий уже прошёл или
+	// пройдёт после нашей блокировки; в обоих случаях старый пароль больше не
+	// даёт доступа.
+	if !bytes.Equal(currentHash, storedHash) {
 		return LoginResult{}, ErrInvalidCredentials
 	}
 
@@ -103,9 +139,12 @@ func (s *Service) Login(ctx context.Context, login, secret string) (LoginResult,
 		}
 	}
 
-	tokens, err := s.sessions.Issue(ctx, accountID, scope)
+	tokens, err := s.sessions.IssueTx(ctx, tx, accountID, scope)
 	if err != nil {
 		return LoginResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return LoginResult{}, unavailable(err)
 	}
 	return LoginResult{Tokens: tokens, AccountID: accountID}, nil
 }
