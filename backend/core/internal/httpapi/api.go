@@ -33,6 +33,9 @@ type Deps struct {
 	// Setup включает маршруты первоначальной настройки. nil означает, что
 	// мастер не сконфигурирован и маршруты отвечают JSON 404.
 	Setup *SetupDeps
+	// Auth включает маршруты входа, текущего пользователя, выхода и смены
+	// пароля. nil означает, что маршруты отвечают JSON 404.
+	Auth *AuthDeps
 }
 
 // NewHandler создаёт маршрутизатор со служебными маршрутами сервиса.
@@ -75,6 +78,9 @@ func NewHandler(deps Deps) http.Handler {
 
 	if deps.Setup != nil {
 		registerSetupRoutes(mux, deps)
+	}
+	if deps.Auth != nil {
+		registerAuthRoutes(mux, deps)
 	}
 
 	return withRequestLogging(deps.Logger, mux)

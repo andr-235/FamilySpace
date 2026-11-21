@@ -13,6 +13,7 @@ import (
 
 	"github.com/andr-235/familyspace/core/internal/csrf"
 	"github.com/andr-235/familyspace/core/internal/password"
+	"github.com/andr-235/familyspace/core/internal/session"
 	"github.com/andr-235/familyspace/core/internal/setup"
 )
 
@@ -20,17 +21,18 @@ const (
 	// setupMaxBodyBytes ограничивает тело настройки: пароль до 1024 символов
 	// (до 4096 байт) и поля владельца помещаются с запасом.
 	setupMaxBodyBytes = 8 << 10
-
-	sessionCookieName = "fs_session"
 )
 
 // SetupDeps — зависимости маршрутов первоначальной настройки. nil отключает
 // маршруты: служебная сборка без настройки отвечает на них JSON 404.
 type SetupDeps struct {
 	Service *setup.Service
-	Issuer  *csrf.Issuer
-	Access  SetupAccess
-	Limiter *SetupLimiter
+	// Sessions — общий механизм сессий. После настройки он выдаёт владельцу
+	// ту же сессию, что и обычный вход.
+	Sessions *session.Service
+	Issuer   *csrf.Issuer
+	Access   SetupAccess
+	Limiter  *SetupLimiter
 }
 
 // registerSetupRoutes добавляет три маршрута мастера и JSON 405 для остальных
@@ -98,7 +100,7 @@ func (h setupHandlers) create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if retryAfter, allowed := h.deps.Setup.Limiter.Allow(clientKey(r)); !allowed {
-		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Round(time.Second)/time.Second)))
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "слишком много попыток настройки")
 		return
 	}
@@ -169,13 +171,17 @@ func (h setupHandlers) create(w http.ResponseWriter, r *http.Request) {
 		"login":        input.Login,
 		"display_name": input.DisplayName,
 	}
-	session, err := h.deps.Setup.Service.CreateSession(r.Context(), result.AccountID)
-	if err != nil {
-		// Настройка уже зафиксирована: отказ выдачи сессии не отменяет её.
-		h.deps.Logger.Warn("сессия владельца не создана после настройки", "error", err.Error())
+	if h.deps.Setup.Sessions == nil {
+		h.deps.Logger.Warn("сервис сессий не сконфигурирован после настройки")
 	} else {
-		setSetupCookie(w, r, sessionCookieName, session.Token, int(setup.SessionTTL/time.Second))
-		response["csrf_token"] = session.CSRFToken
+		tokens, err := h.deps.Setup.Sessions.Issue(r.Context(), result.AccountID, session.ScopeFull)
+		if err != nil {
+			// Настройка уже зафиксирована: отказ выдачи сессии не отменяет её.
+			h.deps.Logger.Warn("сессия владельца не создана после настройки", "error", err.Error())
+		} else {
+			setSessionCookie(w, r, tokens.Token)
+			response["csrf_token"] = tokens.CSRFToken
+		}
 	}
 
 	writeJSON(w, http.StatusCreated, response)
@@ -234,13 +240,13 @@ type setupRequest struct {
 	Password    string `json:"password"`
 }
 
-type setupBodyError struct {
+type bodyError struct {
 	status  int
 	code    string
 	message string
 }
 
-func decodeSetupRequest(w http.ResponseWriter, r *http.Request) (setupRequest, *setupBodyError) {
+func decodeSetupRequest(w http.ResponseWriter, r *http.Request) (setupRequest, *bodyError) {
 	limited := http.MaxBytesReader(w, r.Body, setupMaxBodyBytes)
 	decoder := json.NewDecoder(limited)
 	decoder.DisallowUnknownFields()
@@ -249,20 +255,20 @@ func decodeSetupRequest(w http.ResponseWriter, r *http.Request) (setupRequest, *
 	if err := decoder.Decode(&request); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			return setupRequest{}, &setupBodyError{
+			return setupRequest{}, &bodyError{
 				status:  http.StatusRequestEntityTooLarge,
 				code:    "request_too_large",
 				message: "тело запроса слишком велико",
 			}
 		}
-		return setupRequest{}, &setupBodyError{
+		return setupRequest{}, &bodyError{
 			status:  http.StatusBadRequest,
 			code:    "invalid_request",
 			message: "тело запроса должно быть JSON-объектом с полями csrf_token, login, display_name, password",
 		}
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return setupRequest{}, &setupBodyError{
+		return setupRequest{}, &bodyError{
 			status:  http.StatusBadRequest,
 			code:    "invalid_request",
 			message: "в теле запроса должен быть ровно один JSON-объект",
@@ -290,6 +296,21 @@ func clientKey(r *http.Request) string {
 	return "unknown"
 }
 
+// requestIsSecure определяет исходную схему запроса. Gateway Caddy —
+// единственная точка входа: он сам выставляет X-Forwarded-Proto и игнорирует
+// значение от клиента. Заголовок влияет только на атрибут Secure, поэтому его
+// подмена не даёт доступа — браузер просто не отправит cookie по HTTP.
+func requestIsSecure(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if comma := strings.IndexByte(proto, ','); comma >= 0 {
+		proto = proto[:comma]
+	}
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}
+
 func setSetupCookie(w http.ResponseWriter, r *http.Request, name, value string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
@@ -299,12 +320,22 @@ func setSetupCookie(w http.ResponseWriter, r *http.Request, name, value string, 
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		// Без Domain cookie принадлежит только текущему хосту. Secure
-		// включается при HTTPS; на loopback без HTTPS браузер не отправил бы
-		// такую cookie.
-		Secure: r.TLS != nil,
+		// включается при TLS на сервере или по X-Forwarded-Proto: https от
+		// gateway; на loopback без HTTPS браузер не отправил бы такую cookie.
+		Secure: requestIsSecure(r),
 	})
 }
 
 func clearSetupCookie(w http.ResponseWriter, r *http.Request, name string) {
 	setSetupCookie(w, r, name, "", -1)
+}
+
+// setSessionCookie устанавливает cookie серверной сессии с абсолютным сроком
+// 30 дней. Все остальные атрибуты задаёт setSetupCookie.
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	setSetupCookie(w, r, session.CookieName, token, int(session.AbsoluteTimeout/time.Second))
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	setSetupCookie(w, r, session.CookieName, "", -1)
 }

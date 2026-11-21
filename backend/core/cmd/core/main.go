@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/andr-235/familyspace/core/internal/auth"
 	"github.com/andr-235/familyspace/core/internal/config"
 	"github.com/andr-235/familyspace/core/internal/csrf"
 	"github.com/andr-235/familyspace/core/internal/database"
@@ -23,7 +24,9 @@ import (
 	"github.com/andr-235/familyspace/core/internal/healthcheck"
 	"github.com/andr-235/familyspace/core/internal/httpapi"
 	"github.com/andr-235/familyspace/core/internal/migrate"
+	"github.com/andr-235/familyspace/core/internal/ratelimit"
 	"github.com/andr-235/familyspace/core/internal/server"
+	"github.com/andr-235/familyspace/core/internal/session"
 	"github.com/andr-235/familyspace/core/internal/setup"
 	"github.com/andr-235/familyspace/core/internal/storage"
 )
@@ -114,21 +117,35 @@ func runServe() int {
 		return 1
 	}
 
+	access := httpapi.NewSetupAccess(cfg.SetupDevOrigins)
+	sessions := session.New(db.Pool())
+
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Info:    httpapi.Info{Service: serviceName, Version: version, Commit: commit},
 		Checker: checker,
 		Logger:  logger,
 		Setup: &httpapi.SetupDeps{
-			Service: setup.New(db.Pool()),
-			Issuer:  csrfIssuer,
-			Access:  httpapi.NewSetupAccess(cfg.SetupDevOrigins),
+			Service:  setup.New(db.Pool()),
+			Sessions: sessions,
+			Issuer:   csrfIssuer,
+			Access:   access,
 			Limiter: httpapi.NewSetupLimiter(
 				httpapi.SetupAttemptLimit, httpapi.SetupAttemptWindow, time.Now),
+		},
+		Auth: &httpapi.AuthDeps{
+			Service:  auth.New(db.Pool(), sessions),
+			Sessions: sessions,
+			Issuer:   csrfIssuer,
+			Access:   access,
+			Limiter: ratelimit.New(
+				httpapi.LoginAttemptLimit, httpapi.LoginAttemptWindow, time.Now),
 		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	go runSessionCleanup(ctx, sessions, logger)
 
 	if err := server.New(listenAddr, handler, logger, shutdownTimeout).Run(ctx); err != nil {
 		logger.Error("HTTP-сервер завершился с ошибкой", "error", err.Error())
@@ -137,6 +154,38 @@ func runServe() int {
 
 	logger.Info("сервис остановлен", "service", serviceName)
 	return 0
+}
+
+// runSessionCleanup удаляет истёкшие и давно отозванные строки сессий.
+// Очистка выполняется при старте и далее раз в 15 минут; она не является
+// отдельным сервисом и не меняет схему.
+func runSessionCleanup(ctx context.Context, sessions *session.Service, logger *slog.Logger) {
+	const interval = 15 * time.Minute
+
+	cleanup := func() {
+		cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		removed, err := sessions.Cleanup(cleanupCtx)
+		if err != nil {
+			logger.Warn("очистка сессий не выполнена", "error", err.Error())
+			return
+		}
+		if removed > 0 {
+			logger.Info("истёкшие сессии удалены", "count", removed)
+		}
+	}
+
+	cleanup()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cleanup()
+		}
+	}
 }
 
 // loadServeConfig читает конфигурацию подкоманды serve: базу и хранилище.

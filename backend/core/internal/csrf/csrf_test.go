@@ -100,6 +100,26 @@ func TestVerifyRejectsExpiredAndFutureValues(t *testing.T) {
 	}
 }
 
+func TestNewIssuerWithClock(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
+	current := base
+	issuer, err := NewIssuerWithClock(func() time.Time { return current })
+	if err != nil {
+		t.Fatalf("NewIssuerWithClock() вернул ошибку: %v", err)
+	}
+
+	value, token, err := issuer.Issue()
+	if err != nil {
+		t.Fatalf("Issue() вернул ошибку: %v", err)
+	}
+	current = base.Add(TTL + time.Second)
+	if err := issuer.Verify(value, token); err == nil {
+		t.Fatal("пара с заданными часами не истекла")
+	}
+}
+
 func TestIssuerKeyIsPerProcess(t *testing.T) {
 	t.Parallel()
 

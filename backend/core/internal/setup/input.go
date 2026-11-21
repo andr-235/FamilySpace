@@ -7,11 +7,11 @@ package setup
 
 import (
 	"errors"
-	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/andr-235/familyspace/core/internal/account"
 	"github.com/andr-235/familyspace/core/internal/password"
 )
 
@@ -19,8 +19,6 @@ const (
 	maxDisplayNameLength = 100
 	ownerAuthorAlias     = "Участник 1"
 )
-
-var loginPattern = regexp.MustCompile(`^[a-z0-9._-]{3,64}$`)
 
 // Input — данные первого владельца после нормализации.
 type Input struct {
@@ -35,13 +33,14 @@ type Input struct {
 // схеме регистронезависима. Отображаемое имя обрезается по краям. Пароль
 // принимается как есть — ADR 0008 запрещает обрезку и нормализацию секрета.
 func Normalize(login, displayName, secret string) (Input, error) {
+	normalizedLogin, validLogin := account.NormalizeLogin(login)
 	input := Input{
-		Login:       strings.ToLower(strings.TrimSpace(login)),
+		Login:       normalizedLogin,
 		DisplayName: strings.TrimSpace(displayName),
 		Password:    secret,
 	}
 
-	if !loginPattern.MatchString(input.Login) {
+	if !validLogin {
 		return Input{}, errors.New("логин должен содержать от 3 до 64 символов: латинские буквы, цифры, точку, дефис или подчёркивание")
 	}
 

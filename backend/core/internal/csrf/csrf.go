@@ -1,5 +1,5 @@
 // Package csrf выдаёт доавторизационную пару cookie + токен для мастера
-// настройки по ADR 0007 и ADR 0013.
+// настройки, входа и будущей активации приглашения по ADR 0007 и ADR 0013.
 //
 // Пара не хранится в базе: cookie содержит случайный идентификатор и время
 // выдачи, а токен — HMAC этого значения на ключе процесса. Проверка требует
@@ -47,7 +47,16 @@ type Issuer struct {
 
 // NewIssuer создаёт издателя со случайным ключом процесса.
 func NewIssuer() (*Issuer, error) {
-	issuer := &Issuer{now: time.Now}
+	return NewIssuerWithClock(time.Now)
+}
+
+// NewIssuerWithClock создаёт издателя с заданными часами. Часы нужны, чтобы
+// проверять пятнадцатиминутный срок пары контролируемо.
+func NewIssuerWithClock(now func() time.Time) (*Issuer, error) {
+	if now == nil {
+		now = time.Now
+	}
+	issuer := &Issuer{now: now}
 	if _, err := rand.Read(issuer.key[:]); err != nil {
 		return nil, errors.New("источник случайных чисел недоступен")
 	}

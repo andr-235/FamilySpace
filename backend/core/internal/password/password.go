@@ -70,8 +70,10 @@ func Hash(value string) ([]byte, error) {
 	}
 
 	acquire()
+	// release в defer: паника внутри IDKey не должна навсегда занимать слот
+	// семафора и блокировать остальные операции с паролем.
+	defer release()
 	key := argon2.IDKey([]byte(value), salt, iterations, memoryKiB, parallelism, keyLength)
-	release()
 
 	encoded := fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		argon2.Version, memoryKiB, iterations, parallelism,
@@ -94,9 +96,9 @@ func Verify(value string, encoded []byte) (bool, error) {
 	}
 
 	acquire()
+	defer release()
 	actual := argon2.IDKey([]byte(value), salt, parameters.iterations,
 		parameters.memoryKiB, parameters.parallelism, uint32(len(expected)))
-	release()
 
 	return subtle.ConstantTimeCompare(actual, expected) == 1, nil
 }
@@ -135,7 +137,7 @@ func parse(encoded []byte) (hashParameters, []byte, []byte, error) {
 
 func parseParameters(value string) (hashParameters, error) {
 	var parameters hashParameters
-	seen := 0
+	var seenM, seenT, seenP bool
 	for _, field := range strings.Split(value, ",") {
 		name, raw, ok := strings.Cut(field, "=")
 		if !ok {
@@ -147,28 +149,35 @@ func parseParameters(value string) (hashParameters, error) {
 		}
 		switch name {
 		case "m":
+			if seenM {
+				return hashParameters{}, ErrHash
+			}
 			// Верхняя граница защищает от повреждённого хеша с абсурдным
 			// расходом памяти.
 			if number == 0 || number > 1024*1024 {
 				return hashParameters{}, ErrHash
 			}
 			parameters.memoryKiB = uint32(number)
+			seenM = true
 		case "t":
-			if number == 0 || number > 16 {
+			if seenT || number == 0 || number > 16 {
 				return hashParameters{}, ErrHash
 			}
 			parameters.iterations = uint32(number)
+			seenT = true
 		case "p":
-			if number == 0 || number > 16 {
+			if seenP || number == 0 || number > 16 {
 				return hashParameters{}, ErrHash
 			}
 			parameters.parallelism = uint8(number)
+			seenP = true
 		default:
 			return hashParameters{}, ErrHash
 		}
-		seen++
 	}
-	if seen != 3 {
+	if !seenM || !seenT || !seenP {
+		// Все три параметра обязательны, иначе IDKey получит нулевое
+		// значение и запаникует.
 		return hashParameters{}, ErrHash
 	}
 	return parameters, nil

@@ -2,25 +2,11 @@ package setup
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-)
-
-const (
-	// SessionTTL и sessionScope соответствуют ADR 0007. Полная модель сессий,
-	// включая вход, продление и отзыв, реализуется задачами 3.x; здесь
-	// выдаётся только сессия, необходимая принятому setup-flow.
-	SessionTTL   = 30 * 24 * time.Hour
-	sessionScope = "full"
-
-	sessionTokenLength = 32
 )
 
 var (
@@ -57,13 +43,8 @@ type Result struct {
 	MembershipID string
 }
 
-// Session — сырые значения, которые получает только клиент.
-type Session struct {
-	Token     string
-	CSRFToken string
-}
-
-// Service выполняет настройку и выдачу сессии против PostgreSQL.
+// Service выполняет настройку против PostgreSQL. Сессию владельца выдаёт
+// общий сервис сессий, чтобы вход и настройка использовали один механизм.
 type Service struct {
 	pool *pgxpool.Pool
 }
@@ -140,43 +121,6 @@ func (s *Service) CreateOwner(ctx context.Context, owner Owner) (Result, error) 
 		return Result{}, classify(err)
 	}
 	return result, nil
-}
-
-// CreateSession выдаёт серверную сессию владельца после успешной настройки.
-// Ошибка не отменяет настройку: владелец сможет войти обычным способом после
-// реализации задач 3.x.
-func (s *Service) CreateSession(ctx context.Context, accountID string) (Session, error) {
-	token, err := randomToken()
-	if err != nil {
-		return Session{}, err
-	}
-	csrfToken, err := randomToken()
-	if err != nil {
-		return Session{}, err
-	}
-
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO sessions (account_id, token_hash, csrf_token_hash, scope, absolute_expires_at)
-		VALUES ($1, $2, $3, $4, now() + ($5 * interval '1 second'))`,
-		accountID, hashToken(token), hashToken(csrfToken), sessionScope, int64(SessionTTL/time.Second),
-	)
-	if err != nil {
-		return Session{}, unavailable(err)
-	}
-	return Session{Token: token, CSRFToken: csrfToken}, nil
-}
-
-func randomToken() (string, error) {
-	buffer := make([]byte, sessionTokenLength)
-	if _, err := rand.Read(buffer); err != nil {
-		return "", errors.New("источник случайных чисел недоступен")
-	}
-	return base64.RawURLEncoding.EncodeToString(buffer), nil
-}
-
-func hashToken(token string) []byte {
-	sum := sha256.Sum256([]byte(token))
-	return sum[:]
 }
 
 // classify переводит ошибку PostgreSQL в безопасное описание. Текст драйвера

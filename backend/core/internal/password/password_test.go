@@ -2,8 +2,10 @@ package password
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -120,6 +122,8 @@ func TestVerifyRejectsMalformedHash(t *testing.T) {
 		"повреждённый ключ":  []byte(strings.Replace(string(encoded), parts[5], parts[5][:8], 1)),
 		"абсурдная память":   []byte(strings.Replace(string(encoded), "m=65536", "m=999999999", 1)),
 		"неизвестный парам.": []byte(strings.Replace(string(encoded), "p=2", "x=2", 1)),
+		"дублированная память": []byte(strings.Replace(string(encoded),
+			"m=65536,t=3,p=2", "m=65536,m=65536,t=3", 1)),
 	}
 
 	for name, value := range tests {
@@ -137,6 +141,37 @@ func TestVerifyRejectsMalformedHash(t *testing.T) {
 				t.Fatalf("ошибка раскрывает хеш: %q", err)
 			}
 		})
+	}
+}
+
+func TestCorruptHashDoesNotBlockHashing(t *testing.T) {
+	secret := "valid password value"
+	encoded, err := Hash(secret)
+	if err != nil {
+		t.Fatalf("Hash() вернул ошибку: %v", err)
+	}
+	corrupt := []byte(strings.Replace(string(encoded),
+		"m=65536,t=3,p=2", "m=65536,m=65536,t=3", 1))
+
+	for i := 0; i < maxParallel+1; i++ {
+		ok, err := Verify(secret, corrupt)
+		if !errors.Is(err, ErrHash) || ok {
+			t.Fatalf("Verify() с повреждённым хешем: ok=%t err=%v, ожидался ErrHash", ok, err)
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := Hash(secret)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Hash() после повреждённых хешей вернул ошибку: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Hash() заблокирован: повреждённые хеши заняли слоты семафора")
 	}
 }
 

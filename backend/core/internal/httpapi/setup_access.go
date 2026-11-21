@@ -3,8 +3,9 @@ package httpapi
 import (
 	"net/url"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/andr-235/familyspace/core/internal/ratelimit"
 )
 
 const (
@@ -77,33 +78,19 @@ func (a SetupAccess) AllowsOrigin(origin string) bool {
 	return ok
 }
 
-// SetupLimiter — ограничитель попыток настройки в памяти процесса.
+// SetupLimiter — ограничитель попыток настройки в памяти процесса. Каждая
+// попытка учитывается независимо от исхода, как и было принято в разделе 2.
 //
 // Область действия — прямой адрес соединения (адрес gateway в сети Compose),
 // а не X-Forwarded-For и подобные заголовки. После перезапуска Core API окно
 // начинается заново; состояние настройки при этом остаётся в PostgreSQL.
 type SetupLimiter struct {
-	mu       sync.Mutex
-	limit    int
-	window   time.Duration
-	now      func() time.Time
-	attempts map[string][]time.Time
+	limiter *ratelimit.Limiter
 }
 
 // NewSetupLimiter создаёт ограничитель с заданными пределом, окном и часами.
 func NewSetupLimiter(limit int, window time.Duration, now func() time.Time) *SetupLimiter {
-	if limit < 1 {
-		limit = 1
-	}
-	if now == nil {
-		now = time.Now
-	}
-	return &SetupLimiter{
-		limit:    limit,
-		window:   window,
-		now:      now,
-		attempts: make(map[string][]time.Time, 4),
-	}
+	return &SetupLimiter{limiter: ratelimit.New(limit, window, now)}
 }
 
 // Allow учитывает попытку и сообщает, разрешена ли она. При отказе возвращает
@@ -112,21 +99,5 @@ func (l *SetupLimiter) Allow(key string) (time.Duration, bool) {
 	if l == nil {
 		return 0, true
 	}
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	now := l.now()
-	recent := l.attempts[key][:0]
-	for _, attempt := range l.attempts[key] {
-		if now.Sub(attempt) < l.window {
-			recent = append(recent, attempt)
-		}
-	}
-	if len(recent) >= l.limit {
-		l.attempts[key] = recent
-		return recent[0].Add(l.window).Sub(now), false
-	}
-	l.attempts[key] = append(recent, now)
-	return 0, true
+	return l.limiter.Allow(key)
 }

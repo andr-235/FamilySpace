@@ -18,9 +18,12 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/andr-235/familyspace/core/internal/auth"
 	"github.com/andr-235/familyspace/core/internal/csrf"
 	"github.com/andr-235/familyspace/core/internal/health"
 	"github.com/andr-235/familyspace/core/internal/httpapi"
+	"github.com/andr-235/familyspace/core/internal/ratelimit"
+	"github.com/andr-235/familyspace/core/internal/session"
 	"github.com/andr-235/familyspace/core/internal/setup"
 )
 
@@ -57,14 +60,18 @@ func (c *testClock) Advance(duration time.Duration) {
 // setupEnvironment — изолированная схема, реальный PostgreSQL, HTTP-обработчик
 // Core API и клиент с cookie jar.
 type setupEnvironment struct {
-	schema  migratedSchema
-	pool    *pgxpool.Pool
-	server  *httptest.Server
-	client  *http.Client
-	logs    *syncBuffer
-	clock   *testClock
-	limiter *httpapi.SetupLimiter
-	service *setup.Service
+	schema      migratedSchema
+	pool        *pgxpool.Pool
+	server      *httptest.Server
+	client      *http.Client
+	logs        *syncBuffer
+	clock       *testClock
+	limiter     *httpapi.SetupLimiter
+	service     *setup.Service
+	sessions    *session.Service
+	authService *auth.Service
+	issuer      *csrf.Issuer
+	authLimiter *ratelimit.Limiter
 }
 
 // newSetupEnvironment создаёт пустую схему с production-миграциями и поднимает
@@ -84,6 +91,32 @@ func newSetupEnvironmentOn(t *testing.T, schema migratedSchema) *setupEnvironmen
 // newSetupEnvironmentLimited поднимает окружение с заданным лимитом попыток.
 func newSetupEnvironmentLimited(t *testing.T, schema migratedSchema, attemptLimit int) *setupEnvironment {
 	t.Helper()
+	return newSetupEnvironmentWith(t, schema, attemptLimit, &testClock{now: time.Now()}, nil)
+}
+
+// newSetupEnvironmentOnClock поднимает окружение на существующей схеме с
+// заданными часами. Часы общие для сессий, CSRF и ограничителей.
+func newSetupEnvironmentOnClock(t *testing.T, schema migratedSchema, clock *testClock) *setupEnvironment {
+	t.Helper()
+	return newSetupEnvironmentWith(t, schema, httpapi.SetupAttemptLimit, clock, nil)
+}
+
+// newSetupEnvironmentWithIssuerClock создаёт окружение, у которого срок
+// доавторизационной CSRF-пары зависит от тестовых часов.
+func newSetupEnvironmentWithIssuerClock(t *testing.T) *setupEnvironment {
+	t.Helper()
+	clock := &testClock{now: time.Now()}
+	return newSetupEnvironmentWith(t, newMigratedSchema(t), httpapi.SetupAttemptLimit, clock, clock.Now)
+}
+
+func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit int,
+	clock *testClock, issuerNow func() time.Time,
+) *setupEnvironment {
+	t.Helper()
+	if clock == nil {
+		clock = &testClock{now: time.Now()}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -91,8 +124,8 @@ func newSetupEnvironmentLimited(t *testing.T, schema migratedSchema, attemptLimi
 	if err != nil {
 		t.Fatalf("не удалось разобрать DSN тестовой схемы: %s", sanitized(err, schema.dsn))
 	}
-	// Конкурентный тест открывает несколько соединений одновременно.
-	config.MaxConns = 8
+	// Конкурентные тесты открывают несколько соединений одновременно.
+	config.MaxConns = 16
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		t.Fatalf("не удалось создать пул тестовой схемы: %s", sanitized(err, schema.dsn))
@@ -103,13 +136,22 @@ func newSetupEnvironmentLimited(t *testing.T, schema migratedSchema, attemptLimi
 		t.Fatalf("тестовый пул не подключается: %s", sanitized(err, schema.dsn))
 	}
 
-	issuer, err := csrf.NewIssuer()
+	var issuer *csrf.Issuer
+	if issuerNow != nil {
+		issuer, err = csrf.NewIssuerWithClock(issuerNow)
+	} else {
+		issuer, err = csrf.NewIssuer()
+	}
 	if err != nil {
 		t.Fatalf("csrf.NewIssuer() вернул ошибку: %v", err)
 	}
-	clock := &testClock{now: time.Now()}
+
 	limiter := httpapi.NewSetupLimiter(attemptLimit, httpapi.SetupAttemptWindow, clock.Now)
 	service := setup.New(pool)
+	sessions := session.NewWithClock(pool, clock.Now)
+	authService := auth.New(pool, sessions)
+	authLimiter := ratelimit.New(httpapi.LoginAttemptLimit, httpapi.LoginAttemptWindow, clock.Now)
+	access := httpapi.NewSetupAccess(nil)
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
 
@@ -122,10 +164,18 @@ func newSetupEnvironmentLimited(t *testing.T, schema migratedSchema, attemptLimi
 		Checker: checker,
 		Logger:  logger,
 		Setup: &httpapi.SetupDeps{
-			Service: service,
-			Issuer:  issuer,
-			Access:  httpapi.NewSetupAccess(nil),
-			Limiter: limiter,
+			Service:  service,
+			Sessions: sessions,
+			Issuer:   issuer,
+			Access:   access,
+			Limiter:  limiter,
+		},
+		Auth: &httpapi.AuthDeps{
+			Service:  authService,
+			Sessions: sessions,
+			Issuer:   issuer,
+			Access:   access,
+			Limiter:  authLimiter,
 		},
 	})
 
@@ -137,14 +187,18 @@ func newSetupEnvironmentLimited(t *testing.T, schema migratedSchema, attemptLimi
 	t.Cleanup(server.Close)
 
 	return &setupEnvironment{
-		schema:  schema,
-		pool:    pool,
-		server:  server,
-		client:  &http.Client{Jar: jar, Timeout: 30 * time.Second},
-		logs:    logs,
-		clock:   clock,
-		limiter: limiter,
-		service: service,
+		schema:      schema,
+		pool:        pool,
+		server:      server,
+		client:      &http.Client{Jar: jar, Timeout: 30 * time.Second},
+		logs:        logs,
+		clock:       clock,
+		limiter:     limiter,
+		service:     service,
+		sessions:    sessions,
+		authService: authService,
+		issuer:      issuer,
+		authLimiter: authLimiter,
 	}
 }
 
@@ -178,11 +232,17 @@ func defaultHost(request *http.Request) {
 	}
 }
 
-// request выполняет запрос с заданным Host и возвращает прочитанный ответ.
+// request выполняет запрос клиентом окружения с заданным Host.
 func (e *setupEnvironment) request(t *testing.T, request *http.Request) setupResponse {
 	t.Helper()
+	return e.do(t, e.client, request)
+}
+
+// do выполняет запрос указанным клиентом и возвращает прочитанный ответ.
+func (e *setupEnvironment) do(t *testing.T, client *http.Client, request *http.Request) setupResponse {
+	t.Helper()
 	defaultHost(request)
-	response, err := e.client.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		t.Fatalf("запрос %s %s не выполнен: %v", request.Method, request.URL.Path, err)
 	}
@@ -192,6 +252,131 @@ func (e *setupEnvironment) request(t *testing.T, request *http.Request) setupRes
 		t.Fatalf("тело ответа не прочитано: %v", err)
 	}
 	return setupResponse{Status: response.StatusCode, Header: response.Header, Body: body}
+}
+
+// newClient создаёт отдельный cookie jar: так проверяются несколько
+// независимых сессий и повторный вход.
+func (e *setupEnvironment) newClient(t *testing.T) *http.Client {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("не удалось создать cookie jar: %v", err)
+	}
+	return &http.Client{Jar: jar, Timeout: 30 * time.Second}
+}
+
+func (e *setupEnvironment) getAs(t *testing.T, client *http.Client, path string) setupResponse {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodGet, e.server.URL+path, nil)
+	if err != nil {
+		t.Fatalf("запрос не создан: %v", err)
+	}
+	return e.do(t, client, request)
+}
+
+// postAs отправляет JSON с обязательным Origin. csrfHeader необязателен:
+// доавторизационные запросы передают токен в теле, сессионные — заголовком.
+func (e *setupEnvironment) postAs(t *testing.T, client *http.Client, path, body, csrfHeader string) setupResponse {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodPost, e.server.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("запрос не создан: %v", err)
+	}
+	request.Header.Set("Origin", setupTestOrigin)
+	request.Header.Set("Content-Type", "application/json")
+	if csrfHeader != "" {
+		request.Header.Set(session.CSRFHeader, csrfHeader)
+	}
+	return e.do(t, client, request)
+}
+
+// fetchAuthCSRF получает доавторизационную пару для входа.
+func (e *setupEnvironment) fetchAuthCSRF(t *testing.T, client *http.Client) string {
+	t.Helper()
+	response := e.getAs(t, client, "/v1/auth/csrf")
+	if response.Status != http.StatusOK {
+		t.Fatalf("GET /v1/auth/csrf вернул %d: %s", response.Status, response.string(t))
+	}
+	token, _ := response.json(t)["csrf_token"].(string)
+	if token == "" {
+		t.Fatalf("ответ /v1/auth/csrf не содержит токена: %s", response.string(t))
+	}
+	return token
+}
+
+// login выполняет вход указанным клиентом с новой доавторизационной парой.
+func (e *setupEnvironment) login(t *testing.T, client *http.Client, login, secret string) setupResponse {
+	t.Helper()
+	return e.loginWithCSRF(t, client, e.fetchAuthCSRF(t, client), login, secret)
+}
+
+// loginWithCSRF выполняет вход с явно заданным доавторизационным токеном.
+func (e *setupEnvironment) loginWithCSRF(t *testing.T, client *http.Client, csrfToken, login, secret string) setupResponse {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{
+		"csrf_token": csrfToken,
+		"login":      login,
+		"password":   secret,
+	})
+	if err != nil {
+		t.Fatalf("тело входа не собрано: %v", err)
+	}
+	return e.postAs(t, client, "/v1/auth/login", string(body), "")
+}
+
+// loginOK выполняет успешный вход и возвращает ответ и CSRF сессии.
+func (e *setupEnvironment) loginOK(t *testing.T, client *http.Client) (setupResponse, string) {
+	t.Helper()
+	response := e.login(t, client, setupTestLogin, setupTestPassword)
+	if response.Status != http.StatusOK {
+		t.Fatalf("POST /v1/auth/login вернул %d: %s", response.Status, response.string(t))
+	}
+	csrfToken, _ := response.json(t)["csrf_token"].(string)
+	if csrfToken == "" {
+		t.Fatalf("ответ входа не содержит CSRF сессии: %s", response.string(t))
+	}
+	return response, csrfToken
+}
+
+func (e *setupEnvironment) meAs(t *testing.T, client *http.Client) setupResponse {
+	t.Helper()
+	return e.getAs(t, client, "/v1/me")
+}
+
+func (e *setupEnvironment) logoutAs(t *testing.T, client *http.Client, csrfToken string) setupResponse {
+	t.Helper()
+	return e.postAs(t, client, "/v1/auth/logout", "", csrfToken)
+}
+
+func (e *setupEnvironment) changePasswordAs(t *testing.T, client *http.Client, csrfToken, current, next string) setupResponse {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{
+		"current_password": current,
+		"new_password":     next,
+	})
+	if err != nil {
+		t.Fatalf("тело смены пароля не собрано: %v", err)
+	}
+	return e.postAs(t, client, "/v1/auth/password", string(body), csrfToken)
+}
+
+// requestWithCookie выполняет запрос без cookie jar: так проверяется сессия
+// после перезапуска, когда клиент обращается к новому экземпляру сервера.
+func (e *setupEnvironment) requestWithCookie(t *testing.T, method, path, token, csrfToken, body string) setupResponse {
+	t.Helper()
+	request, err := http.NewRequest(method, e.server.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("запрос не создан: %v", err)
+	}
+	request.AddCookie(&http.Cookie{Name: session.CookieName, Value: token})
+	if method != http.MethodGet {
+		request.Header.Set("Origin", setupTestOrigin)
+		request.Header.Set("Content-Type", "application/json")
+	}
+	if csrfToken != "" {
+		request.Header.Set(session.CSRFHeader, csrfToken)
+	}
+	return e.do(t, &http.Client{Timeout: 30 * time.Second}, request)
 }
 
 func (e *setupEnvironment) get(t *testing.T, path string) setupResponse {
@@ -321,13 +506,18 @@ func assertNoSensitiveValues(t *testing.T, label, text string, secrets ...string
 
 func sessionCookie(t *testing.T, response setupResponse) string {
 	t.Helper()
+	return responseCookie(t, response, session.CookieName)
+}
+
+func responseCookie(t *testing.T, response setupResponse, name string) string {
+	t.Helper()
+	prefix := name + "="
 	for _, cookie := range response.Header.Values("Set-Cookie") {
-		if strings.HasPrefix(cookie, "fs_session=") {
-			value := strings.TrimPrefix(strings.SplitN(cookie, ";", 2)[0], "fs_session=")
-			return value
+		if strings.HasPrefix(cookie, prefix) {
+			return strings.TrimPrefix(strings.SplitN(cookie, ";", 2)[0], prefix)
 		}
 	}
-	t.Fatalf("ответ не содержит cookie сессии: %v", response.Header.Values("Set-Cookie"))
+	t.Fatalf("ответ не содержит cookie %s: %v", name, response.Header.Values("Set-Cookie"))
 	return ""
 }
 
