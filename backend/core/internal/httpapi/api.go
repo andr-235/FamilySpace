@@ -36,6 +36,8 @@ type Deps struct {
 	// Auth включает маршруты входа, текущего пользователя, выхода и смены
 	// пароля. nil означает, что маршруты отвечают JSON 404.
 	Auth *AuthDeps
+	// Invitation включает маршруты приглашений. nil означает JSON 404.
+	Invitation *InvitationDeps
 }
 
 // NewHandler создаёт маршрутизатор со служебными маршрутами сервиса.
@@ -81,6 +83,9 @@ func NewHandler(deps Deps) http.Handler {
 	}
 	if deps.Auth != nil {
 		registerAuthRoutes(mux, deps)
+	}
+	if deps.Invitation != nil {
+		registerInvitationRoutes(mux, deps)
 	}
 
 	return withRequestLogging(deps.Logger, mux)

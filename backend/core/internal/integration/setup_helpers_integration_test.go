@@ -22,6 +22,7 @@ import (
 	"github.com/andr-235/familyspace/core/internal/csrf"
 	"github.com/andr-235/familyspace/core/internal/health"
 	"github.com/andr-235/familyspace/core/internal/httpapi"
+	"github.com/andr-235/familyspace/core/internal/invitation"
 	"github.com/andr-235/familyspace/core/internal/ratelimit"
 	"github.com/andr-235/familyspace/core/internal/recovery"
 	"github.com/andr-235/familyspace/core/internal/session"
@@ -72,9 +73,12 @@ type setupEnvironment struct {
 	sessions        *session.Service
 	authService     *auth.Service
 	recoveryService *recovery.Service
+	invitations     *invitation.Service
 	issuer          *csrf.Issuer
 	authLimiter     *ratelimit.Limiter
 	recoveryLimiter *ratelimit.Limiter
+	// ownerCSRF — CSRF текущей сессии владельца после setUpOwner.
+	ownerCSRF string
 }
 
 // newSetupEnvironment создаёт пустую схему с production-миграциями и поднимает
@@ -156,6 +160,7 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 	authLimiter := ratelimit.New(httpapi.LoginAttemptLimit, httpapi.LoginAttemptWindow, clock.Now)
 	recoveryService := recovery.New(pool)
 	recoveryLimiter := ratelimit.New(httpapi.RecoveryAttemptLimit, httpapi.RecoveryAttemptWindow, clock.Now)
+	invitationService := invitation.NewWithClock(pool, clock.Now)
 	access := httpapi.NewSetupAccess(nil)
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
@@ -184,6 +189,10 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 			Recovery:        recoveryService,
 			RecoveryLimiter: recoveryLimiter,
 		},
+		Invitation: &httpapi.InvitationDeps{
+			Service:  invitationService,
+			Sessions: sessions,
+		},
 	})
 
 	jar, err := cookiejar.New(nil)
@@ -205,6 +214,7 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		sessions:        sessions,
 		authService:     authService,
 		recoveryService: recoveryService,
+		invitations:     invitationService,
 		issuer:          issuer,
 		authLimiter:     authLimiter,
 		recoveryLimiter: recoveryLimiter,

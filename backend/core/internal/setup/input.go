@@ -7,18 +7,12 @@ package setup
 
 import (
 	"errors"
-	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/andr-235/familyspace/core/internal/account"
 	"github.com/andr-235/familyspace/core/internal/password"
 )
 
-const (
-	maxDisplayNameLength = 100
-	ownerAuthorAlias     = "Участник 1"
-)
+const ownerAuthorAlias = "Участник 1"
 
 // Input — данные первого владельца после нормализации.
 type Input struct {
@@ -34,26 +28,22 @@ type Input struct {
 // принимается как есть — ADR 0008 запрещает обрезку и нормализацию секрета.
 func Normalize(login, displayName, secret string) (Input, error) {
 	normalizedLogin, validLogin := account.NormalizeLogin(login)
-	input := Input{
-		Login:       normalizedLogin,
-		DisplayName: strings.TrimSpace(displayName),
-		Password:    secret,
-	}
-
 	if !validLogin {
 		return Input{}, errors.New("логин должен содержать от 3 до 64 символов: латинские буквы, цифры, точку, дефис или подчёркивание")
 	}
 
-	nameLength := utf8.RuneCountInString(input.DisplayName)
-	if nameLength == 0 || nameLength > maxDisplayNameLength {
-		return Input{}, errors.New("имя должно содержать от 1 до 100 символов")
-	}
-	if strings.IndexFunc(input.DisplayName, unicode.IsControl) >= 0 {
-		return Input{}, errors.New("имя не должно содержать управляющих символов")
-	}
-
-	if err := password.Validate(input.Password); err != nil {
+	normalizedName, err := account.NormalizeDisplayName(displayName)
+	if err != nil {
 		return Input{}, err
 	}
-	return input, nil
+
+	if err := password.Validate(secret); err != nil {
+		return Input{}, err
+	}
+
+	return Input{
+		Login:       normalizedLogin,
+		DisplayName: normalizedName,
+		Password:    secret,
+	}, nil
 }

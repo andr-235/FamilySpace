@@ -23,6 +23,7 @@ import (
 	"github.com/andr-235/familyspace/core/internal/health"
 	"github.com/andr-235/familyspace/core/internal/healthcheck"
 	"github.com/andr-235/familyspace/core/internal/httpapi"
+	"github.com/andr-235/familyspace/core/internal/invitation"
 	"github.com/andr-235/familyspace/core/internal/migrate"
 	"github.com/andr-235/familyspace/core/internal/ratelimit"
 	"github.com/andr-235/familyspace/core/internal/recovery"
@@ -145,6 +146,10 @@ func runServe() int {
 			Recovery: recovery.New(db.Pool()),
 			RecoveryLimiter: ratelimit.New(
 				httpapi.RecoveryAttemptLimit, httpapi.RecoveryAttemptWindow, time.Now),
+		},
+		Invitation: &httpapi.InvitationDeps{
+			Service:  invitation.New(db.Pool()),
+			Sessions: sessions,
 		},
 	})
 

@@ -22,10 +22,10 @@ const (
 	sqlStateForeignKeyViolation   = "23503"
 	sqlStateUniqueViolation       = "23505"
 	sqlStateCheckViolation        = "23514"
-	expectedMigrationVersionCount = 6
+	expectedMigrationVersionCount = 7
 	// expectedAppliedOnEmptySchema включает baseline-миграцию: goose считает
-	// применёнными версии 1–5.
-	expectedAppliedOnEmptySchema = 5
+	// применёнными версии 1–6.
+	expectedAppliedOnEmptySchema = 6
 )
 
 // expectedDomainTables — полный набор таблиц после миграций раздела 1:

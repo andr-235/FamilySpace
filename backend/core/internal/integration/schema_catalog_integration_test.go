@@ -20,8 +20,10 @@ var domainTableSpecs = map[string]tableSpec{
 			{Name: "purge_effective_at", Type: "timestamp with time zone", NotNull: false},
 			{Name: "purge_started_at", Type: "timestamp with time zone", NotNull: false},
 			{Name: "purged_at", Type: "timestamp with time zone", NotNull: false},
+			{Name: "author_alias_seq", Type: "integer", NotNull: true},
 		},
 		Constraints: []string{
+			"spaces_author_alias_seq_check",
 			"spaces_owner_membership_fk",
 			"spaces_pkey",
 			"spaces_purge_effective_check",
