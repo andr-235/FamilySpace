@@ -14,12 +14,22 @@ type Config struct {
 	// DatabaseDSN — строка подключения к базе Core API. Значение проверяется
 	// при старте и передаётся в пул соединений; сам пул открывается в сервисе.
 	DatabaseDSN string
+	// SetupDevOrigins — явно разрешённые точки входа dev-профиля Vite для
+	// маршрутов настройки. Пустой список означает, что allowlist содержит
+	// только production-адреса.
+	SetupDevOrigins []string
 }
 
 // Load читает параметры через getenv и проверяет их.
 func Load(getenv func(string) string) (Config, error) {
+	devOrigins, err := parseSetupDevOrigins(getenv("CORE_SETUP_DEV_ORIGIN"))
+	if err != nil {
+		return Config{}, err
+	}
+
 	cfg := Config{
-		DatabaseDSN: strings.TrimSpace(getenv("CORE_DATABASE_DSN")),
+		DatabaseDSN:     strings.TrimSpace(getenv("CORE_DATABASE_DSN")),
+		SetupDevOrigins: devOrigins,
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
@@ -58,4 +68,51 @@ func validateDSN(dsn string) error {
 		return errors.New("не указано имя базы данных")
 	}
 	return nil
+}
+
+// parseSetupDevOrigins читает необязательный список dev-точек входа через
+// запятую. Допускаются только локальные origin с явным портом: production
+// allowlist не расширяется автоматически, а внешний адрес в этой переменной
+// был бы обходом ограничения.
+func parseSetupDevOrigins(value string) ([]string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	origins := make([]string, 0, 2)
+	for _, item := range strings.Split(trimmed, ",") {
+		origin := strings.TrimSpace(item)
+		if origin == "" {
+			continue
+		}
+		parsed, err := url.Parse(origin)
+		if err != nil {
+			return nil, errors.New("CORE_SETUP_DEV_ORIGIN содержит некорректный origin")
+		}
+		if parsed.Scheme != "http" && parsed.Scheme != "https" {
+			return nil, errors.New("CORE_SETUP_DEV_ORIGIN должен использовать http или https")
+		}
+		if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
+			(parsed.Path != "" && parsed.Path != "/") {
+			return nil, errors.New("CORE_SETUP_DEV_ORIGIN должен содержать только схему, хост и порт")
+		}
+		if parsed.Port() == "" {
+			return nil, errors.New("CORE_SETUP_DEV_ORIGIN должен указывать порт")
+		}
+		if !isLoopbackHost(parsed.Hostname()) {
+			return nil, errors.New("CORE_SETUP_DEV_ORIGIN должен указывать на loopback-хост")
+		}
+		origins = append(origins, strings.ToLower(parsed.Scheme+"://"+parsed.Host))
+	}
+	return origins, nil
+}
+
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	default:
+		return false
+	}
 }

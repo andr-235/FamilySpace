@@ -1,0 +1,310 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/andr-235/familyspace/core/internal/csrf"
+	"github.com/andr-235/familyspace/core/internal/password"
+	"github.com/andr-235/familyspace/core/internal/setup"
+)
+
+const (
+	// setupMaxBodyBytes ограничивает тело настройки: пароль до 1024 символов
+	// (до 4096 байт) и поля владельца помещаются с запасом.
+	setupMaxBodyBytes = 8 << 10
+
+	sessionCookieName = "fs_session"
+)
+
+// SetupDeps — зависимости маршрутов первоначальной настройки. nil отключает
+// маршруты: служебная сборка без настройки отвечает на них JSON 404.
+type SetupDeps struct {
+	Service *setup.Service
+	Issuer  *csrf.Issuer
+	Access  SetupAccess
+	Limiter *SetupLimiter
+}
+
+// registerSetupRoutes добавляет три маршрута мастера и JSON 405 для остальных
+// методов. После настройки те же маршруты отвечают 404 из обработчиков.
+func registerSetupRoutes(mux *http.ServeMux, deps Deps) {
+	handlers := setupHandlers{deps: deps}
+
+	mux.HandleFunc("GET /v1/setup/status", handlers.status)
+	mux.HandleFunc("GET /v1/setup/csrf", handlers.issueCSRF)
+	mux.HandleFunc("POST /v1/setup", handlers.create)
+
+	mux.HandleFunc("/v1/setup/status", setupMethodNotAllowed(http.MethodGet))
+	mux.HandleFunc("/v1/setup/csrf", setupMethodNotAllowed(http.MethodGet))
+	mux.HandleFunc("/v1/setup", setupMethodNotAllowed(http.MethodPost))
+}
+
+type setupHandlers struct {
+	deps Deps
+}
+
+// status сообщает, что мастер доступен. После настройки маршрут скрыт.
+func (h setupHandlers) status(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !h.available(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "setup_required"})
+}
+
+// issueCSRF выдаёт доавторизационную пару cookie + токен на 15 минут.
+func (h setupHandlers) issueCSRF(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !h.available(w, r) {
+		return
+	}
+
+	value, token, err := h.deps.Setup.Issuer.Issue()
+	if err != nil {
+		h.internalError(w, err)
+		return
+	}
+	setSetupCookie(w, r, csrf.CookieName, value, int(csrf.TTL/time.Second))
+	writeJSON(w, http.StatusOK, map[string]string{"csrf_token": token})
+}
+
+// create проверяет Host, состояние настройки, Origin, content type, лимит,
+// CSRF и данные владельца, затем создаёт владельца, пространство и членство
+// одной транзакцией.
+func (h setupHandlers) create(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !h.available(w, r) {
+		return
+	}
+
+	origins := r.Header.Values("Origin")
+	if len(origins) != 1 || !h.deps.Setup.Access.AllowsOrigin(origins[0]) {
+		writeError(w, http.StatusForbidden, "origin_not_allowed",
+			"изменяющий запрос должен приходить с разрешённого локального origin")
+		return
+	}
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type",
+			"требуется Content-Type application/json")
+		return
+	}
+
+	if retryAfter, allowed := h.deps.Setup.Limiter.Allow(clientKey(r)); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Round(time.Second)/time.Second)))
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "слишком много попыток настройки")
+		return
+	}
+
+	request, bodyError := decodeSetupRequest(w, r)
+	if bodyError != nil {
+		writeError(w, bodyError.status, bodyError.code, bodyError.message)
+		return
+	}
+
+	cookie, err := r.Cookie(csrf.CookieName)
+	if err != nil || cookie.Value == "" {
+		writeError(w, http.StatusForbidden, "csrf_invalid", "csrf-токен отсутствует или недействителен")
+		return
+	}
+	if err := h.deps.Setup.Issuer.Verify(cookie.Value, request.CSRFToken); err != nil {
+		writeError(w, http.StatusForbidden, "csrf_invalid", "csrf-токен отсутствует или недействителен")
+		return
+	}
+
+	input, err := setup.Normalize(request.Login, request.DisplayName, request.Password)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	hash, err := password.Hash(input.Password)
+	if err != nil {
+		h.internalError(w, err)
+		return
+	}
+
+	result, err := h.deps.Setup.Service.CreateOwner(r.Context(), setup.Owner{
+		Login:        input.Login,
+		DisplayName:  input.DisplayName,
+		PasswordHash: hash,
+	})
+	switch {
+	case errors.Is(err, setup.ErrConfigured):
+		// Проигравший конкурентный запрос видит то же, что и любой запрос
+		// после настройки: мастер скрыт.
+		setupNotFound(w)
+		return
+	case errors.Is(err, setup.ErrConflict):
+		// Конфликт логина возможен в гонке с запросом, который уже завершил
+		// настройку. Тогда мастер для клиента закрыт так же, как при любом
+		// запросе после настройки.
+		configured, checkErr := h.deps.Setup.Service.Configured(r.Context())
+		if checkErr != nil {
+			h.unavailable(w, checkErr)
+			return
+		}
+		if configured {
+			setupNotFound(w)
+			return
+		}
+		writeError(w, http.StatusConflict, "setup_conflict", "настройка не выполнена")
+		return
+	case err != nil:
+		h.unavailable(w, err)
+		return
+	}
+
+	clearSetupCookie(w, r, csrf.CookieName)
+
+	response := map[string]string{
+		"status":       "configured",
+		"login":        input.Login,
+		"display_name": input.DisplayName,
+	}
+	session, err := h.deps.Setup.Service.CreateSession(r.Context(), result.AccountID)
+	if err != nil {
+		// Настройка уже зафиксирована: отказ выдачи сессии не отменяет её.
+		h.deps.Logger.Warn("сессия владельца не создана после настройки", "error", err.Error())
+	} else {
+		setSetupCookie(w, r, sessionCookieName, session.Token, int(setup.SessionTTL/time.Second))
+		response["csrf_token"] = session.CSRFToken
+	}
+
+	writeJSON(w, http.StatusCreated, response)
+}
+
+// available объединяет проверку Host и состояния настройки. Возвращает false,
+// если ответ уже записан: недопустимый Host и завершённая настройка дают
+// одинаковый JSON 404.
+func (h setupHandlers) available(w http.ResponseWriter, r *http.Request) bool {
+	if !h.deps.Setup.Access.AllowsHost(r.Host) {
+		setupNotFound(w)
+		return false
+	}
+	configured, err := h.deps.Setup.Service.Configured(r.Context())
+	if err != nil {
+		h.unavailable(w, err)
+		return false
+	}
+	if configured {
+		setupNotFound(w)
+		return false
+	}
+	return true
+}
+
+func (h setupHandlers) unavailable(w http.ResponseWriter, err error) {
+	h.deps.Logger.Error("настройка недоступна", "error", err.Error())
+	writeError(w, http.StatusServiceUnavailable, "unavailable", "сервис временно недоступен")
+}
+
+func (h setupHandlers) internalError(w http.ResponseWriter, err error) {
+	h.deps.Logger.Error("ошибка настройки", "error", err.Error())
+	writeError(w, http.StatusInternalServerError, "internal_error", "настройка не выполнена")
+}
+
+func setupNotFound(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeError(w, http.StatusNotFound, "not_found", "маршрут не найден")
+}
+
+func setupMethodNotAllowed(allow string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Allow", allow)
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "метод не поддерживается")
+	}
+}
+
+// setupRequest — принятый контракт POST /v1/setup. Неизвестные поля
+// отклоняются, чтобы клиент не считал принятыми данные, которых сервер не
+// понимает.
+type setupRequest struct {
+	CSRFToken   string `json:"csrf_token"`
+	Login       string `json:"login"`
+	DisplayName string `json:"display_name"`
+	Password    string `json:"password"`
+}
+
+type setupBodyError struct {
+	status  int
+	code    string
+	message string
+}
+
+func decodeSetupRequest(w http.ResponseWriter, r *http.Request) (setupRequest, *setupBodyError) {
+	limited := http.MaxBytesReader(w, r.Body, setupMaxBodyBytes)
+	decoder := json.NewDecoder(limited)
+	decoder.DisallowUnknownFields()
+
+	var request setupRequest
+	if err := decoder.Decode(&request); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return setupRequest{}, &setupBodyError{
+				status:  http.StatusRequestEntityTooLarge,
+				code:    "request_too_large",
+				message: "тело запроса слишком велико",
+			}
+		}
+		return setupRequest{}, &setupBodyError{
+			status:  http.StatusBadRequest,
+			code:    "invalid_request",
+			message: "тело запроса должно быть JSON-объектом с полями csrf_token, login, display_name, password",
+		}
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return setupRequest{}, &setupBodyError{
+			status:  http.StatusBadRequest,
+			code:    "invalid_request",
+			message: "в теле запроса должен быть ровно один JSON-объект",
+		}
+	}
+	return request, nil
+}
+
+func isJSONContentType(value string) bool {
+	mediaType, _, err := mime.ParseMediaType(value)
+	return err == nil && strings.EqualFold(mediaType, "application/json")
+}
+
+// clientKey возвращает адрес прямого соединения без порта. Proxy-заголовки
+// (X-Forwarded-For, Forwarded, X-Real-IP) не читаются: они не являются
+// доказательством происхождения запроса.
+func clientKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	if r.RemoteAddr != "" {
+		return r.RemoteAddr
+	}
+	return "unknown"
+}
+
+func setSetupCookie(w http.ResponseWriter, r *http.Request, name, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		// Без Domain cookie принадлежит только текущему хосту. Secure
+		// включается при HTTPS; на loopback без HTTPS браузер не отправил бы
+		// такую cookie.
+		Secure: r.TLS != nil,
+	})
+}
+
+func clearSetupCookie(w http.ResponseWriter, r *http.Request, name string) {
+	setSetupCookie(w, r, name, "", -1)
+}

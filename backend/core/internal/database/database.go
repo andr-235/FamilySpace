@@ -52,3 +52,9 @@ func (db *DB) Check(ctx context.Context) error {
 func (db *DB) Close() {
 	db.pool.Close()
 }
+
+// Pool отдаёт пул доменным пакетам, которым нужны транзакции. Соединение
+// по-прежнему открывается при первом запросе, а не при создании пула.
+func (db *DB) Pool() *pgxpool.Pool {
+	return db.pool
+}

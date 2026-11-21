@@ -74,6 +74,9 @@ services:
       S3_ACCESS_KEY: "${S3_ACCESS_KEY:?Не задан S3_ACCESS_KEY. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
       S3_SECRET_KEY: "${S3_SECRET_KEY:?Не задан S3_SECRET_KEY. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
       S3_BUCKET: "${S3_BUCKET:?Не задан S3_BUCKET. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      # Необязательный список локальных origin dev-профиля Vite для мастера
+      # настройки. Пустое значение оставляет только production-allowlist.
+      CORE_SETUP_DEV_ORIGIN: "${CORE_SETUP_DEV_ORIGIN:-}"
     depends_on:
       migrate-core:
         condition: service_completed_successfully

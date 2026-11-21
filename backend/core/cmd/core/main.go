@@ -17,12 +17,14 @@ import (
 	"time"
 
 	"github.com/andr-235/familyspace/core/internal/config"
+	"github.com/andr-235/familyspace/core/internal/csrf"
 	"github.com/andr-235/familyspace/core/internal/database"
 	"github.com/andr-235/familyspace/core/internal/health"
 	"github.com/andr-235/familyspace/core/internal/healthcheck"
 	"github.com/andr-235/familyspace/core/internal/httpapi"
 	"github.com/andr-235/familyspace/core/internal/migrate"
 	"github.com/andr-235/familyspace/core/internal/server"
+	"github.com/andr-235/familyspace/core/internal/setup"
 	"github.com/andr-235/familyspace/core/internal/storage"
 )
 
@@ -95,6 +97,7 @@ func runServe() int {
 		// Журналируются только имена параметров, без значений.
 		"parameters", []string{
 			"CORE_DATABASE_DSN",
+			"CORE_SETUP_DEV_ORIGIN",
 			"S3_ENDPOINT",
 			"S3_REGION",
 			"S3_ACCESS_KEY",
@@ -105,10 +108,23 @@ func runServe() int {
 
 	checker := newReadinessChecker(db.Check, storageClient.CheckBucket)
 
+	csrfIssuer, err := csrf.NewIssuer()
+	if err != nil {
+		logger.Error("csrf-издатель не создан", "error", err.Error())
+		return 1
+	}
+
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Info:    httpapi.Info{Service: serviceName, Version: version, Commit: commit},
 		Checker: checker,
 		Logger:  logger,
+		Setup: &httpapi.SetupDeps{
+			Service: setup.New(db.Pool()),
+			Issuer:  csrfIssuer,
+			Access:  httpapi.NewSetupAccess(cfg.SetupDevOrigins),
+			Limiter: httpapi.NewSetupLimiter(
+				httpapi.SetupAttemptLimit, httpapi.SetupAttemptWindow, time.Now),
+		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

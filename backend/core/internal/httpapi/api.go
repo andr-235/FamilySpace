@@ -30,6 +30,9 @@ type Deps struct {
 	Info    Info
 	Checker *health.Checker
 	Logger  *slog.Logger
+	// Setup включает маршруты первоначальной настройки. nil означает, что
+	// мастер не сконфигурирован и маршруты отвечают JSON 404.
+	Setup *SetupDeps
 }
 
 // NewHandler создаёт маршрутизатор со служебными маршрутами сервиса.
@@ -69,6 +72,10 @@ func NewHandler(deps Deps) http.Handler {
 	})
 
 	mux.HandleFunc("/", notFound)
+
+	if deps.Setup != nil {
+		registerSetupRoutes(mux, deps)
+	}
 
 	return withRequestLogging(deps.Logger, mux)
 }

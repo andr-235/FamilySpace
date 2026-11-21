@@ -101,3 +101,67 @@ func TestLoad(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadSetupDevOrigin(t *testing.T) {
+	t.Parallel()
+
+	const validDSN = "postgres://familyspace_core:local-only-test-password@postgres:5432/familyspace"
+
+	tests := []struct {
+		name      string
+		value     string
+		want      []string
+		wantErr   bool
+		wantInErr string
+	}{
+		{name: "не задан"},
+		{name: "пустой", value: "   "},
+		{name: "один адрес", value: "http://127.0.0.1:5173", want: []string{"http://127.0.0.1:5173"}},
+		{name: "два адреса", value: " http://127.0.0.1:5173 , http://localhost:5173 ",
+			want: []string{"http://127.0.0.1:5173", "http://localhost:5173"}},
+		{name: "без порта", value: "http://127.0.0.1", wantErr: true, wantInErr: "CORE_SETUP_DEV_ORIGIN"},
+		{name: "внешний хост", value: "http://192.168.1.10:5173", wantErr: true, wantInErr: "CORE_SETUP_DEV_ORIGIN"},
+		{name: "чужой домен", value: "http://example.com:5173", wantErr: true, wantInErr: "CORE_SETUP_DEV_ORIGIN"},
+		{name: "с путём", value: "http://127.0.0.1:5173/app", wantErr: true, wantInErr: "CORE_SETUP_DEV_ORIGIN"},
+		{name: "с учётными данными", value: "http://user:pass@127.0.0.1:5173", wantErr: true, wantInErr: "CORE_SETUP_DEV_ORIGIN"},
+		{name: "другая схема", value: "ftp://127.0.0.1:5173", wantErr: true, wantInErr: "CORE_SETUP_DEV_ORIGIN"},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg, err := Load(func(key string) string {
+				switch key {
+				case "CORE_DATABASE_DSN":
+					return validDSN
+				case "CORE_SETUP_DEV_ORIGIN":
+					return test.value
+				default:
+					return ""
+				}
+			})
+			if test.wantErr {
+				if err == nil {
+					t.Fatal("Load() принял недопустимый CORE_SETUP_DEV_ORIGIN")
+				}
+				if !strings.Contains(err.Error(), test.wantInErr) {
+					t.Fatalf("ошибка %q не называет параметр %s", err, test.wantInErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() вернул ошибку: %v", err)
+			}
+			if len(cfg.SetupDevOrigins) != len(test.want) {
+				t.Fatalf("dev-origins = %v, ожидались %v", cfg.SetupDevOrigins, test.want)
+			}
+			for index := range test.want {
+				if cfg.SetupDevOrigins[index] != test.want[index] {
+					t.Fatalf("dev-origins = %v, ожидались %v", cfg.SetupDevOrigins, test.want)
+				}
+			}
+		})
+	}
+}
