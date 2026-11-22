@@ -22,18 +22,18 @@ const (
 	sqlStateForeignKeyViolation   = "23503"
 	sqlStateUniqueViolation       = "23505"
 	sqlStateCheckViolation        = "23514"
-	expectedMigrationVersionCount = 7
+	expectedMigrationVersionCount = 8
 	// expectedAppliedOnEmptySchema включает baseline-миграцию: goose считает
-	// применёнными версии 1–6.
-	expectedAppliedOnEmptySchema = 6
+	// применёнными версии 1–7.
+	expectedAppliedOnEmptySchema = 7
 )
 
-// expectedDomainTables — полный набор таблиц после миграций раздела 1:
-// служебная таблица goose и одиннадцать доменных таблиц.
+// expectedDomainTables — полный набор таблиц после миграций разделов 1–6:
+// служебная таблица goose и двенадцать доменных таблиц.
 var expectedDomainTables = []string{
 	"accounts", "audit_events", "export_artifacts", "goose_db_version",
-	"invitations", "memberships", "ownership_transfers", "purge_objects",
-	"recovery_codes", "recovery_grants", "sessions", "spaces",
+	"invitations", "memberships", "notifications", "ownership_transfers",
+	"purge_objects", "recovery_codes", "recovery_grants", "sessions", "spaces",
 }
 
 // migratedSchema — изолированная временная схема с применёнными production-

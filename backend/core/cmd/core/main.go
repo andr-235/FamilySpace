@@ -24,7 +24,10 @@ import (
 	"github.com/andr-235/familyspace/core/internal/healthcheck"
 	"github.com/andr-235/familyspace/core/internal/httpapi"
 	"github.com/andr-235/familyspace/core/internal/invitation"
+	"github.com/andr-235/familyspace/core/internal/membership"
 	"github.com/andr-235/familyspace/core/internal/migrate"
+	"github.com/andr-235/familyspace/core/internal/notification"
+	"github.com/andr-235/familyspace/core/internal/ownership"
 	"github.com/andr-235/familyspace/core/internal/ratelimit"
 	"github.com/andr-235/familyspace/core/internal/recovery"
 	"github.com/andr-235/familyspace/core/internal/server"
@@ -150,6 +153,15 @@ func runServe() int {
 		Invitation: &httpapi.InvitationDeps{
 			Service:  invitation.New(db.Pool()),
 			Sessions: sessions,
+		},
+		Ownership: &httpapi.OwnershipDeps{
+			Service: ownership.New(db.Pool()),
+		},
+		Membership: &httpapi.MembershipDeps{
+			Service: membership.New(db.Pool()),
+		},
+		Notification: &httpapi.NotificationDeps{
+			Service: notification.New(db.Pool()),
 		},
 	})
 

@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/andr-235/familyspace/core/internal/ownership"
 	"github.com/andr-235/familyspace/core/internal/password"
 	"github.com/andr-235/familyspace/core/internal/session"
 )
@@ -129,7 +130,8 @@ func (s *Service) Verify(ctx context.Context, input string) (Grant, error) {
 		return Grant{}, unavailable(err)
 	}
 
-	if _, err := cancelPendingTransfers(ctx, tx, accountID); err != nil {
+	if _, err := ownership.CancelPendingForAccount(ctx, tx, accountID,
+		session.RevokedRecoveryCode); err != nil {
 		return Grant{}, err
 	}
 
@@ -243,7 +245,8 @@ func (s *Service) SetPassword(ctx context.Context, grantToken, next string) (Pas
 		return PasswordResult{}, ErrInvalidGrant
 	}
 
-	if _, err := cancelPendingTransfers(ctx, tx, accountID); err != nil {
+	if _, err := ownership.CancelPendingForAccount(ctx, tx, accountID,
+		session.RevokedRecoveryPassword); err != nil {
 		return PasswordResult{}, err
 	}
 
@@ -305,25 +308,6 @@ func (s *Service) Reissue(ctx context.Context, accountID, current string) ([]Cod
 		return nil, unavailable(err)
 	}
 	return codes, nil
-}
-
-// cancelPendingTransfers отменяет незавершённую передачу владения, если
-// аккаунт участвует в ней как отдающая или принимающая сторона.
-func cancelPendingTransfers(ctx context.Context, tx Execer, accountID string) (int64, error) {
-	tag, err := tx.Exec(ctx, `
-		UPDATE ownership_transfers
-		SET state = 'cancelled'
-		WHERE state = 'pending'
-		  AND (
-			from_membership_id IN (SELECT id FROM memberships WHERE account_id = $1)
-			OR to_membership_id IN (SELECT id FROM memberships WHERE account_id = $1)
-		  )`,
-		accountID,
-	)
-	if err != nil {
-		return 0, unavailable(err)
-	}
-	return tag.RowsAffected(), nil
 }
 
 func scopeFor(accountState, membershipID, spaceState string) string {

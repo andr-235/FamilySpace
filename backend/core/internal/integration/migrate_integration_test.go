@@ -69,7 +69,7 @@ func TestMigrationsApplyOnEmptySchema(t *testing.T) {
 
 	versions := versionRows(t, ctx, conn, schema.name)
 	if len(versions) != expectedMigrationVersionCount {
-		t.Fatalf("в goose_db_version %d записей, ожидались baseline и 6 применённых версий: %s",
+		t.Fatalf("в goose_db_version %d записей, ожидались baseline и 7 применённых версий: %s",
 			len(versions), describeVersions(versions))
 	}
 	for index, version := range versions {

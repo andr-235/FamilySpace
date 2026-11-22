@@ -55,6 +55,8 @@ func (s *Service) Now() time.Time {
 // Блокировка пространства сериализует конкурентные выпуски: два активных
 // токена на пространство не остаются.
 func (s *Service) Create(ctx context.Context, actor Actor) (Created, error) {
+	now := s.Now()
+
 	token, err := newToken()
 	if err != nil {
 		return Created{}, err
@@ -70,7 +72,7 @@ func (s *Service) Create(ctx context.Context, actor Actor) (Created, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	spaceState, err := lockOwnedSpace(ctx, tx, actor)
+	spaceState, err := lockOwnedSpace(ctx, tx, actor, now)
 	if err != nil {
 		return Created{}, err
 	}
@@ -82,7 +84,6 @@ func (s *Service) Create(ctx context.Context, actor Actor) (Created, error) {
 		return Created{}, err
 	}
 
-	now := s.Now()
 	expiresAt := now.Add(TTL)
 
 	if err := expireStale(ctx, tx, actor.SpaceID, now); err != nil {
@@ -121,13 +122,15 @@ func (s *Service) Create(ctx context.Context, actor Actor) (Created, error) {
 // вызов безопасен: отсутствие активного приглашения не является ошибкой.
 // Использованные приглашения и созданные членства не затрагиваются.
 func (s *Service) RevokeCurrent(ctx context.Context, actor Actor) (bool, error) {
+	now := s.Now()
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, unavailable(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	spaceState, err := lockOwnedSpace(ctx, tx, actor)
+	spaceState, err := lockOwnedSpace(ctx, tx, actor, now)
 	if err != nil {
 		return false, err
 	}
@@ -135,7 +138,6 @@ func (s *Service) RevokeCurrent(ctx context.Context, actor Actor) (bool, error) 
 		return false, ErrSpaceNotActive
 	}
 
-	now := s.Now()
 	if err := expireStale(ctx, tx, actor.SpaceID, now); err != nil {
 		return false, err
 	}
@@ -195,7 +197,7 @@ func (s *Service) Activate(ctx context.Context, input Activation) (Activated, er
 	// выпуска и отзыва приглашения.
 	var spaceState string
 	err = tx.QueryRow(ctx, `
-		SELECT state FROM spaces WHERE id = $1 FOR UPDATE`, spaceID,
+		SELECT state FROM spaces WHERE id = $1 FOR NO KEY UPDATE`, spaceID,
 	).Scan(&spaceState)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Activated{}, ErrInvitationInvalid
@@ -244,7 +246,7 @@ func (s *Service) Activate(ctx context.Context, input Activation) (Activated, er
 	}
 
 	// 3. Незавершённая передача владения запрещает изменение состава.
-	if err := requireNoPendingTransfer(ctx, tx, spaceID); err != nil {
+	if err := requireNoPendingTransfer(ctx, tx, spaceID, now); err != nil {
 		return Activated{}, err
 	}
 
@@ -333,8 +335,9 @@ func (s *Service) lookupInvitation(ctx context.Context, tokenHash []byte, now ti
 
 // lockOwnedSpace блокирует пространство и проверяет по PostgreSQL, что актор —
 // действующий владелец с активным аккаунтом и активным членством. Роль не
-// выводится из slot: источник истины — spaces.owner_membership_id.
-func lockOwnedSpace(ctx context.Context, tx pgx.Tx, actor Actor) (string, error) {
+// выводится из slot: источник истины — spaces.owner_membership_id. Режим
+// NO KEY UPDATE совместим с KEY SHARE внешнего ключа notifications.space_id.
+func lockOwnedSpace(ctx context.Context, tx pgx.Tx, actor Actor, now time.Time) (string, error) {
 	var (
 		state             string
 		ownerMembershipID string
@@ -343,7 +346,7 @@ func lockOwnedSpace(ctx context.Context, tx pgx.Tx, actor Actor) (string, error)
 		SELECT state, coalesce(owner_membership_id::text, '')
 		FROM spaces
 		WHERE id = $1
-		FOR UPDATE`,
+		FOR NO KEY UPDATE`,
 		actor.SpaceID,
 	).Scan(&state, &ownerMembershipID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -384,20 +387,23 @@ func lockOwnedSpace(ctx context.Context, tx pgx.Tx, actor Actor) (string, error)
 		return "", ErrNotOwner
 	}
 
-	if err := requireNoPendingTransfer(ctx, tx, actor.SpaceID); err != nil {
+	if err := requireNoPendingTransfer(ctx, tx, actor.SpaceID, now); err != nil {
 		return "", err
 	}
 	return state, nil
 }
 
-func requireNoPendingTransfer(ctx context.Context, tx pgx.Tx, spaceID string) error {
+// requireNoPendingTransfer запрещает изменение состава, пока передача
+// действительно активна. Просроченная строка не блокирует операцию: запрет
+// временный, даже если передачу ещё не перевели в expired отдельным вызовом.
+func requireNoPendingTransfer(ctx context.Context, tx pgx.Tx, spaceID string, now time.Time) error {
 	var pending bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM ownership_transfers
-			WHERE space_id = $1 AND state = 'pending'
+			WHERE space_id = $1 AND state = 'pending' AND expires_at > $2
 		)`,
-		spaceID,
+		spaceID, now,
 	).Scan(&pending); err != nil {
 		return unavailable(err)
 	}

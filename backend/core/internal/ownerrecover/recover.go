@@ -69,6 +69,8 @@ func (s *Service) Recover(ctx context.Context, next string) (Result, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// NO KEY UPDATE: совместима с KEY SHARE уведомлений и конфликтует с
+	// изменением состояния пространства, включая запуск удаления.
 	var (
 		spaceID        string
 		spaceState     string
@@ -78,7 +80,7 @@ func (s *Service) Recover(ctx context.Context, next string) (Result, error) {
 		SELECT id, state, owner_membership_id
 		FROM spaces
 		WHERE state <> 'purged'
-		FOR UPDATE`).Scan(&spaceID, &spaceState, &ownerMembersID)
+		FOR NO KEY UPDATE`).Scan(&spaceID, &spaceState, &ownerMembersID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Result{}, ErrNoOwner
 	}

@@ -18,10 +18,10 @@ import (
 	"github.com/andr-235/familyspace/core/internal/migrate"
 )
 
-// TestMigrationBackfillsAuthorAliasSeq проверяет реальный переход схемы 5 → 6
+// TestMigrationBackfillsAuthorAliasSeq проверяет реальный переход схемы 5 → 7
 // на непустых данных: production-миграции 1–5, строки пространства, активного
-// владельца, завершённых членств и очищенного пространства, затем миграция
-// 00006. Ограничения PostgreSQL не отключаются.
+// владельца, завершённых членств и очищенного пространства, затем миграции
+// 00006–00007. Ограничения PostgreSQL не отключаются.
 func TestMigrationBackfillsAuthorAliasSeq(t *testing.T) {
 	schema := newTestSchema(t)
 
@@ -82,12 +82,12 @@ func TestMigrationBackfillsAuthorAliasSeq(t *testing.T) {
 		t.Fatalf("не удалось создать очищенное пространство: %v", err)
 	}
 
-	// 3. Применяется только недостающая миграция 00006.
+	// 3. Применяются недостающие миграции 00006 и 00007.
 	if err := migrate.Run(ctx, schema.dsn, migrationsDir(t), migrationLockTimeout, discardLogger()); err != nil {
-		t.Fatalf("миграция 00006 не применилась к непустым данным: %s", sanitized(err, schema.dsn))
+		t.Fatalf("миграции 00006–00007 не применились к непустым данным: %s", sanitized(err, schema.dsn))
 	}
-	if version := maxAppliedVersion(t, ctx, conn, schema.name); version != 6 {
-		t.Fatalf("после перехода версия схемы %d, ожидалась 6", version)
+	if version := maxAppliedVersion(t, ctx, conn, schema.name); version != 7 {
+		t.Fatalf("после перехода версия схемы %d, ожидалась 7", version)
 	}
 	if !authorAliasColumnExists(t, ctx, conn, schema.name) {
 		t.Fatal("после миграции 00006 нет столбца spaces.author_alias_seq")

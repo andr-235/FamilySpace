@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/andr-235/familyspace/core/internal/account"
+	"github.com/andr-235/familyspace/core/internal/ownership"
 	"github.com/andr-235/familyspace/core/internal/password"
 	"github.com/andr-235/familyspace/core/internal/session"
 )
@@ -208,6 +209,12 @@ func (s *Service) ChangePassword(ctx context.Context, sessionID, accountID, curr
 		accountID, nextHash,
 	); err != nil {
 		return unavailable(err)
+	}
+	// Незавершённая передача владения отменяется в той же транзакции: после
+	// смены пароля её уже нельзя подтвердить старым учётным данным.
+	if _, err := ownership.CancelPendingForAccount(ctx, tx, accountID,
+		session.RevokedPasswordChange); err != nil {
+		return err
 	}
 	if _, err := session.RevokeAllForAccount(ctx, tx, accountID, session.RevokedPasswordChange); err != nil {
 		return err

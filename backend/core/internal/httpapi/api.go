@@ -38,6 +38,12 @@ type Deps struct {
 	Auth *AuthDeps
 	// Invitation включает маршруты приглашений. nil означает JSON 404.
 	Invitation *InvitationDeps
+	// Ownership включает маршруты передачи владения. nil означает JSON 404.
+	Ownership *OwnershipDeps
+	// Membership включает маршруты выхода и исключения. nil означает JSON 404.
+	Membership *MembershipDeps
+	// Notification включает маршрут уведомлений. nil означает JSON 404.
+	Notification *NotificationDeps
 }
 
 // NewHandler создаёт маршрутизатор со служебными маршрутами сервиса.
@@ -86,6 +92,15 @@ func NewHandler(deps Deps) http.Handler {
 	}
 	if deps.Invitation != nil {
 		registerInvitationRoutes(mux, deps)
+	}
+	if deps.Ownership != nil {
+		registerOwnershipRoutes(mux, deps)
+	}
+	if deps.Membership != nil {
+		registerMembershipRoutes(mux, deps)
+	}
+	if deps.Notification != nil {
+		registerNotificationRoutes(mux, deps)
 	}
 
 	return withRequestLogging(deps.Logger, mux)

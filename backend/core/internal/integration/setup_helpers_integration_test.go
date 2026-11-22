@@ -23,6 +23,9 @@ import (
 	"github.com/andr-235/familyspace/core/internal/health"
 	"github.com/andr-235/familyspace/core/internal/httpapi"
 	"github.com/andr-235/familyspace/core/internal/invitation"
+	"github.com/andr-235/familyspace/core/internal/membership"
+	"github.com/andr-235/familyspace/core/internal/notification"
+	"github.com/andr-235/familyspace/core/internal/ownership"
 	"github.com/andr-235/familyspace/core/internal/ratelimit"
 	"github.com/andr-235/familyspace/core/internal/recovery"
 	"github.com/andr-235/familyspace/core/internal/session"
@@ -74,6 +77,9 @@ type setupEnvironment struct {
 	authService     *auth.Service
 	recoveryService *recovery.Service
 	invitations     *invitation.Service
+	ownerships      *ownership.Service
+	memberships     *membership.Service
+	notifications   *notification.Service
 	issuer          *csrf.Issuer
 	authLimiter     *ratelimit.Limiter
 	recoveryLimiter *ratelimit.Limiter
@@ -161,6 +167,9 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 	recoveryService := recovery.New(pool)
 	recoveryLimiter := ratelimit.New(httpapi.RecoveryAttemptLimit, httpapi.RecoveryAttemptWindow, clock.Now)
 	invitationService := invitation.NewWithClock(pool, clock.Now)
+	ownershipService := ownership.NewWithClock(pool, clock.Now)
+	membershipService := membership.NewWithClock(pool, clock.Now)
+	notificationService := notification.New(pool)
 	access := httpapi.NewSetupAccess(nil)
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
@@ -193,6 +202,15 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 			Service:  invitationService,
 			Sessions: sessions,
 		},
+		Ownership: &httpapi.OwnershipDeps{
+			Service: ownershipService,
+		},
+		Membership: &httpapi.MembershipDeps{
+			Service: membershipService,
+		},
+		Notification: &httpapi.NotificationDeps{
+			Service: notificationService,
+		},
 	})
 
 	jar, err := cookiejar.New(nil)
@@ -215,6 +233,9 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		authService:     authService,
 		recoveryService: recoveryService,
 		invitations:     invitationService,
+		ownerships:      ownershipService,
+		memberships:     membershipService,
+		notifications:   notificationService,
 		issuer:          issuer,
 		authLimiter:     authLimiter,
 		recoveryLimiter: recoveryLimiter,

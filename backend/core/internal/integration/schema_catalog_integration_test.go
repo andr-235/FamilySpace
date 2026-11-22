@@ -207,6 +207,31 @@ var domainTableSpecs = map[string]tableSpec{
 		},
 		FKDelete: map[string]string{"invitations_space_id_fkey": "c"},
 	},
+	"notifications": {
+		Columns: []columnSpec{
+			{Name: "id", Type: "uuid", NotNull: true},
+			{Name: "account_id", Type: "uuid", NotNull: true},
+			{Name: "space_id", Type: "uuid", NotNull: false},
+			{Name: "kind", Type: "text", NotNull: true},
+			{Name: "payload", Type: "jsonb", NotNull: true},
+			{Name: "created_at", Type: "timestamp with time zone", NotNull: true},
+		},
+		Constraints: []string{
+			"notifications_account_id_fkey",
+			"notifications_kind_check",
+			"notifications_payload_object_check",
+			"notifications_pkey",
+			"notifications_space_id_fkey",
+		},
+		Indexes: []string{
+			"notifications_account_created_idx",
+			"notifications_pkey",
+		},
+		FKDelete: map[string]string{
+			"notifications_account_id_fkey": "c",
+			"notifications_space_id_fkey":   "n",
+		},
+	},
 	"ownership_transfers": {
 		Columns: []columnSpec{
 			{Name: "id", Type: "uuid", NotNull: true},
