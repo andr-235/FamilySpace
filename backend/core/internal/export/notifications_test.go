@@ -128,6 +128,8 @@ func TestNotificationPayloadPolicyCoversKnownKinds(t *testing.T) {
 		notification.KindOwnershipTransferCancelled,
 		notification.KindOwnershipTransferExpired,
 		notification.KindMembershipExcluded,
+		notification.KindSpaceDeletionStarted,
+		notification.KindSpaceDeletionCancelled,
 	} {
 		if _, ok := notificationPayloadPolicy[kind]; !ok {
 			t.Fatalf("для типа %q нет политики экспорта", kind)

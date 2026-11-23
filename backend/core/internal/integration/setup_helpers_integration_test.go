@@ -31,6 +31,7 @@ import (
 	"github.com/andr-235/familyspace/core/internal/recovery"
 	"github.com/andr-235/familyspace/core/internal/session"
 	"github.com/andr-235/familyspace/core/internal/setup"
+	"github.com/andr-235/familyspace/core/internal/spacedeletion"
 	"github.com/andr-235/familyspace/core/internal/storage"
 )
 
@@ -83,6 +84,7 @@ type setupEnvironment struct {
 	memberships     *membership.Service
 	notifications   *notification.Service
 	exports         *export.Service
+	deletions       *spacedeletion.Service
 	exportPrefix    string
 	objectStore     *storage.Client
 	issuer          *csrf.Issuer
@@ -254,6 +256,7 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		exportService *export.Service
 		exportLimiter *ratelimit.Limiter
 		exportPrefix  string
+		objectWriter  export.ObjectStore
 	)
 	if exportSetup != nil {
 		objectStore, err = storage.New(s3Config(t))
@@ -265,6 +268,7 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		if exportSetup.wrap != nil {
 			store = exportSetup.wrap(objectStore)
 		}
+		objectWriter = store
 		exportService = export.NewWithOptions(pool, store, clock.Now, exportSetup.options)
 		limit := exportSetup.attemptLimit
 		if limit <= 0 {
@@ -291,6 +295,16 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		health.Check{Name: "database", Probe: pool.Ping},
 		health.Check{Name: "storage", Probe: func(context.Context) error { return nil }},
 	)
+
+	deletionOptions := spacedeletion.DefaultOptions()
+	if exportPrefix != "" {
+		deletionOptions.ObjectPrefix = exportPrefix
+	}
+	var deletionObjects spacedeletion.ObjectStore
+	if objectWriter != nil {
+		deletionObjects = objectWriter
+	}
+	deletionService := spacedeletion.NewWithOptions(pool, deletionObjects, clock.Now, deletionOptions)
 	deps := httpapi.Deps{
 		Info:    httpapi.Info{Service: "core-api", Version: "test", Commit: "test"},
 		Checker: checker,
@@ -324,6 +338,9 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		Notification: &httpapi.NotificationDeps{
 			Service: notificationService,
 		},
+		Deletion: &httpapi.DeletionDeps{
+			Service: deletionService,
+		},
 	}
 	if exportService != nil {
 		deps.Export = &httpapi.ExportDeps{Service: exportService, Limiter: exportLimiter}
@@ -354,6 +371,7 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		memberships:     membershipService,
 		notifications:   notificationService,
 		exports:         exportService,
+		deletions:       deletionService,
 		exportPrefix:    exportPrefix,
 		objectStore:     objectStore,
 		issuer:          issuer,

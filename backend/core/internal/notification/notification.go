@@ -29,6 +29,10 @@ const (
 	KindOwnershipTransferExpired = "ownership_transfer_expired"
 	// KindMembershipExcluded — участник исключён владельцем.
 	KindMembershipExcluded = "membership_excluded"
+	// KindSpaceDeletionStarted — владелец запустил удаление пространства.
+	KindSpaceDeletionStarted = "space_deletion_started"
+	// KindSpaceDeletionCancelled — удаление отменено до начала очистки.
+	KindSpaceDeletionCancelled = "space_deletion_cancelled"
 
 	// ListLimit ограничивает ответ GET /v1/notifications последними событиями.
 	// Пагинация в этапе 2 не требуется.

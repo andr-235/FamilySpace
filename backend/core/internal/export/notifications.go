@@ -40,6 +40,12 @@ var notificationPayloadPolicy = map[string]map[string]func(string) bool{
 		"access":       enum("export_only"),
 		"purge_due_at": validTimestamp,
 	},
+	notification.KindSpaceDeletionStarted: {
+		"purge_effective_at": validTimestamp,
+	},
+	notification.KindSpaceDeletionCancelled: {
+		"reason": enum("cancelled"),
+	},
 }
 
 // safeNotificationPayload возвращает JSON-объект только с разрешёнными полями

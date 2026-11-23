@@ -38,6 +38,8 @@ func TestNotificationKindsAreStable(t *testing.T) {
 		KindOwnershipTransferCancelled,
 		KindOwnershipTransferExpired,
 		KindMembershipExcluded,
+		KindSpaceDeletionStarted,
+		KindSpaceDeletionCancelled,
 	} {
 		if kind == "" || strings.Contains(kind, " ") {
 			t.Fatalf("некорректный тип уведомления %q", kind)

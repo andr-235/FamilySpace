@@ -45,10 +45,10 @@ const (
 	// s3OperationTimeout ограничивает одну загрузку, удаление или перечисление
 	// объектов. Общий срок создания архива задаётся отдельно.
 	s3OperationTimeout = 60 * time.Second
-	// reconcileLockKey — ключ advisory-блокировки, которая сериализует
+	// ReconcileLockKey — ключ advisory-блокировки, которая сериализует
 	// создание артефакта и сверку осиротевших объектов. Значение постоянно:
 	// его видят все экземпляры Core API одной базы.
-	reconcileLockKey int64 = 0x46534558504f5254 // "FSEXPORT"
+	ReconcileLockKey int64 = 0x46534558504f5254 // "FSEXPORT"
 )
 
 // Инженерные пределы экспорта. Это защита процесса и диска, а не продуктовый
@@ -343,7 +343,7 @@ func (s *Service) Create(ctx context.Context, accountID string) (Created, error)
 // lockForReconcile берёт транзакционную advisory-блокировку сверки. Она
 // сериализует создание артефакта с ReconcileOrphans.
 func lockForReconcile(ctx context.Context, tx pgx.Tx) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, reconcileLockKey)
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, ReconcileLockKey)
 	return err
 }
 
@@ -502,7 +502,7 @@ func (s *Service) ReconcileOrphans(ctx context.Context) (int, error) {
 
 	var acquired bool
 	if err := tx.QueryRow(ctx,
-		`SELECT pg_try_advisory_xact_lock($1)`, reconcileLockKey,
+		`SELECT pg_try_advisory_xact_lock($1)`, ReconcileLockKey,
 	).Scan(&acquired); err != nil {
 		return 0, dbUnavailable(err)
 	}

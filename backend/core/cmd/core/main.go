@@ -34,6 +34,7 @@ import (
 	"github.com/andr-235/familyspace/core/internal/server"
 	"github.com/andr-235/familyspace/core/internal/session"
 	"github.com/andr-235/familyspace/core/internal/setup"
+	"github.com/andr-235/familyspace/core/internal/spacedeletion"
 	"github.com/andr-235/familyspace/core/internal/storage"
 )
 
@@ -129,6 +130,7 @@ func runServe() int {
 	sessions := session.New(db.Pool())
 	exportService := export.New(db.Pool(), storageClient)
 	exportLimiter := ratelimit.New(export.CreateAttemptLimit, export.CreateAttemptWindow, time.Now)
+	deletionService := spacedeletion.New(db.Pool(), storageClient)
 
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Info:    httpapi.Info{Service: serviceName, Version: version, Commit: commit},
@@ -170,6 +172,9 @@ func runServe() int {
 			Service: exportService,
 			Limiter: exportLimiter,
 		},
+		Deletion: &httpapi.DeletionDeps{
+			Service: deletionService,
+		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -177,6 +182,9 @@ func runServe() int {
 
 	go runSessionCleanup(ctx, sessions, logger)
 	go runExportMaintenance(ctx, exportService, logger)
+	// Планировщик очистки пространств запускается сразу: незавершённая
+	// очистка после перезапуска продолжается без ожидания тика.
+	go deletionService.Run(ctx, logger)
 
 	if err := server.New(listenAddr, handler, logger, shutdownTimeout).Run(ctx); err != nil {
 		logger.Error("HTTP-сервер завершился с ошибкой", "error", err.Error())

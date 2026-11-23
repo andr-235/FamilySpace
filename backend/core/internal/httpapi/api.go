@@ -47,6 +47,9 @@ type Deps struct {
 	// Export включает маршруты создания и скачивания архива. nil означает
 	// JSON 404.
 	Export *ExportDeps
+	// Deletion включает маршруты жизненного цикла удаления пространства. nil
+	// означает JSON 404.
+	Deletion *DeletionDeps
 }
 
 // NewHandler создаёт маршрутизатор со служебными маршрутами сервиса.
@@ -107,6 +110,9 @@ func NewHandler(deps Deps) http.Handler {
 	}
 	if deps.Export != nil {
 		registerExportRoutes(mux, deps)
+	}
+	if deps.Deletion != nil {
+		registerDeletionRoutes(mux, deps)
 	}
 
 	return withRequestLogging(deps.Logger, mux)
