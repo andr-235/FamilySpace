@@ -46,6 +46,9 @@ const (
 	DefaultBatchSize = 100
 	// DefaultObjectPrefix — приватный префикс артефактов экспорта.
 	DefaultObjectPrefix = "exports/"
+	// dueCheckTimeout ограничивает проверку срока при запросе: она только
+	// фиксирует переход в purging и не выполняет очистку S3.
+	dueCheckTimeout = 5 * time.Second
 
 	// purgeLockKey сериализует очистку между экземплярами Core API.
 	purgeLockKey int64 = 0x46535055524745 // "FSPURGE"

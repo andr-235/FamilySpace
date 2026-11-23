@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/andr-235/familyspace/core/internal/export"
 	"github.com/andr-235/familyspace/core/internal/storage"
@@ -63,40 +64,14 @@ func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (int, err
 	ctx, cancel := context.WithTimeout(ctx, s.options.PassTimeout)
 	defer cancel()
 
-	conn, err := s.pool.Acquire(ctx)
+	release, acquired, err := s.lockPass(ctx)
 	if err != nil {
-		return 0, unavailable(err)
-	}
-	defer conn.Release()
-
-	var acquired bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, purgeLockKey).Scan(&acquired); err != nil {
-		return 0, unavailable(err)
+		return 0, err
 	}
 	if !acquired {
 		return 0, nil
 	}
-	defer func() {
-		unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer unlockCancel()
-		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, purgeLockKey)
-	}()
-
-	// Та же блокировка, что у создания и сверки экспорта: незавершённая
-	// загрузка не может оставить объект без записи в манифесте.
-	var exportLocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, export.ReconcileLockKey).
-		Scan(&exportLocked); err != nil {
-		return 0, unavailable(err)
-	}
-	if !exportLocked {
-		return 0, nil
-	}
-	defer func() {
-		unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer unlockCancel()
-		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, export.ReconcileLockKey)
-	}()
+	defer release()
 
 	var firstErr error
 	remember := func(err error) {
@@ -141,6 +116,85 @@ func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (int, err
 		}
 	}
 	return purged, firstErr
+}
+
+// CheckDue — проверка срока при запросе: если пространство ещё в
+// pending_deletion и плановая дата очистки наступила, переход в purging
+// фиксируется отдельной транзакцией, не дожидаясь следующего тика. Очистка S3
+// и строк PostgreSQL выполняется обычным проходом планировщика: запрос только
+// делает переход durable и не удаляет данные.
+//
+// Advisory-блокировки общие с планировщиком: при занятости проверка
+// пропускается, и переход выполнит очередной проход.
+func (s *Service) CheckDue(ctx context.Context, spaceID string) (bool, error) {
+	if s.pool == nil {
+		return false, ErrUnavailable
+	}
+	if spaceID == "" {
+		return false, ErrNotOwner
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, dueCheckTimeout)
+	defer cancel()
+
+	release, acquired, err := s.lockPass(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !acquired {
+		return false, nil
+	}
+	defer release()
+
+	return s.transitionToPurging(ctx, spaceID)
+}
+
+// lockPass берёт advisory-блокировки прохода очистки и сверки экспорта на
+// выделенном соединении. acquired == false означает, что проход уже идёт:
+// вызывающая сторона пропускает работу, не дожидаясь блокировки.
+func (s *Service) lockPass(ctx context.Context) (release func(), acquired bool, err error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, unavailable(err)
+	}
+
+	var purgeLocked bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, purgeLockKey).
+		Scan(&purgeLocked); err != nil {
+		conn.Release()
+		return nil, false, unavailable(err)
+	}
+	if !purgeLocked {
+		conn.Release()
+		return nil, false, nil
+	}
+
+	// Та же блокировка, что у создания и сверки экспорта: незавершённая
+	// загрузка не может оставить объект без записи в манифесте.
+	var exportLocked bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, export.ReconcileLockKey).
+		Scan(&exportLocked); err != nil {
+		unlockAdvisory(conn, purgeLockKey)
+		conn.Release()
+		return nil, false, unavailable(err)
+	}
+	if !exportLocked {
+		unlockAdvisory(conn, purgeLockKey)
+		conn.Release()
+		return nil, false, nil
+	}
+
+	return func() {
+		unlockAdvisory(conn, export.ReconcileLockKey)
+		unlockAdvisory(conn, purgeLockKey)
+		conn.Release()
+	}, true, nil
+}
+
+func unlockAdvisory(conn *pgxpool.Conn, key int64) {
+	unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, key)
 }
 
 // transitionToPurging фиксирует переход pending_deletion → purging отдельной

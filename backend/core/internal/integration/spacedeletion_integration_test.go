@@ -192,6 +192,131 @@ func TestSpaceDeletionStartReadOnlyAndCancel(t *testing.T) {
 	}
 }
 
+// TestSpaceDeletionStatusCheckMakesDueTransitionDurable проверяет 8.5:
+// проверка срока при запросе GET /v1/space/deletion фиксирует durable-переход
+// в purging, не дожидаясь тика планировщика. До срока состояние не меняется, а
+// удаление данных остаётся за обычным проходом планировщика.
+func TestSpaceDeletionStatusCheckMakesDueTransitionDurable(t *testing.T) {
+	t.Run("до срока состояние не меняется", func(t *testing.T) {
+		env := newSetupEnvironmentWithExport(t)
+		state := env.setupTwoMembers(t)
+		if response := env.startDeletionAs(t, state.OwnerClient, state.OwnerCSRF,
+			setupTestPassword); response.Status != http.StatusOK {
+			t.Fatalf("запуск удаления вернул %d: %s", response.Status, response.string(t))
+		}
+
+		response := env.deletionStatusAs(t, state.OwnerClient)
+		if response.Status != http.StatusOK {
+			t.Fatalf("GET /v1/space/deletion вернул %d: %s", response.Status, response.string(t))
+		}
+		if response.json(t)["state"] != "pending_deletion" {
+			t.Fatalf("статус до срока: %s", response.string(t))
+		}
+		if got := env.readSpaceDeletionByID(t, state.SpaceID).State; got != "pending_deletion" {
+			t.Fatalf("состояние до срока %q", got)
+		}
+		if count := env.countRowsEvent(t, "space_purge_started", state.SpaceID); count != 0 {
+			t.Fatalf("до срока зафиксировано событий очистки: %d", count)
+		}
+	})
+
+	t.Run("после срока запрос фиксирует purging", func(t *testing.T) {
+		env := newSetupEnvironmentWithExport(t)
+		state := env.setupTwoMembers(t)
+		if response := env.startDeletionAs(t, state.OwnerClient, state.OwnerCSRF,
+			setupTestPassword); response.Status != http.StatusOK {
+			t.Fatalf("запуск удаления вернул %d: %s", response.Status, response.string(t))
+		}
+		env.forceDeletionDue(t, state.SpaceID)
+
+		response := env.deletionStatusAs(t, state.OwnerClient)
+		if response.Status != http.StatusOK {
+			t.Fatalf("GET /v1/space/deletion вернул %d: %s", response.Status, response.string(t))
+		}
+		body := response.json(t)
+		if body["state"] != "purging" {
+			t.Fatalf("статус после срока: %s", response.string(t))
+		}
+		if _, ok := body["purge_started_at"].(string); !ok {
+			t.Fatalf("ответ не содержит purge_started_at: %s", response.string(t))
+		}
+
+		row := env.readSpaceDeletionByID(t, state.SpaceID)
+		if row.State != "purging" || row.PurgeStartedAt == nil {
+			t.Fatalf("строка spaces после проверки: %+v", row)
+		}
+		if count := env.countRowsEvent(t, "space_purge_started", state.SpaceID); count != 1 {
+			t.Fatalf("событий начала очистки %d, ожидалось 1", count)
+		}
+		// Запрос не удаляет данные: строки и S3 остаются до прохода планировщика.
+		if count := env.countByTable(t, "accounts"); count != 2 {
+			t.Fatalf("проверка при запросе удалила аккаунты: %d", count)
+		}
+
+		// В purging сессия ограничена export_only: состояние удаления больше не
+		// читается, а очистку завершает планировщик.
+		if response := env.deletionStatusAs(t, state.OwnerClient); response.Status != http.StatusForbidden ||
+			deletionErrorCode(t, response) != "forbidden" {
+			t.Fatalf("GET в purging вернул %d/%q: %s",
+				response.Status, deletionErrorCode(t, response), response.string(t))
+		}
+		if purged := env.mustProcessDue(t); purged != 1 {
+			t.Fatalf("планировщик очистил %d пространств, ожидалось 1", purged)
+		}
+		if got := env.readSpaceDeletionByID(t, state.SpaceID).State; got != "purged" {
+			t.Fatalf("состояние после планировщика %q", got)
+		}
+	})
+
+	t.Run("конкурентная проверка переводит один раз", func(t *testing.T) {
+		env := newSetupEnvironmentWithExport(t)
+		state := env.setupTwoMembers(t)
+		if response := env.startDeletionAs(t, state.OwnerClient, state.OwnerCSRF,
+			setupTestPassword); response.Status != http.StatusOK {
+			t.Fatalf("запуск удаления вернул %d: %s", response.Status, response.string(t))
+		}
+		env.forceDeletionDue(t, state.SpaceID)
+
+		const attempts = 4
+		var (
+			wg       sync.WaitGroup
+			mu       sync.Mutex
+			started  int
+			failures []error
+		)
+		for attempt := 0; attempt < attempts; attempt++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				transitioned, err := env.deletions.CheckDue(testContext(t), state.SpaceID)
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					failures = append(failures, err)
+					return
+				}
+				if transitioned {
+					started++
+				}
+			}()
+		}
+		wg.Wait()
+
+		if len(failures) > 0 {
+			t.Fatalf("конкурентная проверка завершилась ошибкой: %v", failures)
+		}
+		if started != 1 {
+			t.Fatalf("переход в purging выполнен %d раз, ожидался 1", started)
+		}
+		if got := env.readSpaceDeletionByID(t, state.SpaceID).State; got != "purging" {
+			t.Fatalf("состояние после конкурентной проверки %q", got)
+		}
+		if count := env.countRowsEvent(t, "space_purge_started", state.SpaceID); count != 1 {
+			t.Fatalf("после конкурентной проверки событий очистки %d, ожидалось 1", count)
+		}
+	})
+}
+
 // TestSpaceDeletionCancelDoesNotRestoreCleanedData проверяет 8.4: отмена
 // возвращает active, но очищенный аккаунт, отозванные сессии и отозванное
 // приглашение не восстанавливаются.

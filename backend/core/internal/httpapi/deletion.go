@@ -106,6 +106,8 @@ func (h deletionHandlers) cancel(w http.ResponseWriter, r *http.Request) {
 
 // status возвращает состояние удаления собственного пространства. Данные
 // чужого пространства не запрашиваются: идентификатор берётся из сессии.
+// Проверка при запросе фиксирует durable-переход в purging, если плановая дата
+// уже наступила; удаление данных выполняет планировщик.
 func (h deletionHandlers) status(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !h.available(w) {
@@ -120,6 +122,15 @@ func (h deletionHandlers) status(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden",
 			"состояние удаления доступно только действующему участнику")
 		return
+	}
+
+	// Сбой проверки не мешает чтению состояния: переход повторит планировщик,
+	// а срок очистки — «не ранее», поэтому задержка контракт не нарушает.
+	if _, err := h.deps.Deletion.Service.CheckDue(r.Context(), principal.SpaceID); err != nil {
+		if h.deps.Logger != nil {
+			h.deps.Logger.Warn("проверка срока очистки не выполнена",
+				slog.String("error", err.Error()))
+		}
 	}
 
 	deletion, err := h.deps.Deletion.Service.Status(r.Context(), spacedeletion.Actor{
