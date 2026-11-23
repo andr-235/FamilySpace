@@ -44,6 +44,9 @@ type Deps struct {
 	Membership *MembershipDeps
 	// Notification включает маршрут уведомлений. nil означает JSON 404.
 	Notification *NotificationDeps
+	// Export включает маршруты создания и скачивания архива. nil означает
+	// JSON 404.
+	Export *ExportDeps
 }
 
 // NewHandler создаёт маршрутизатор со служебными маршрутами сервиса.
@@ -101,6 +104,9 @@ func NewHandler(deps Deps) http.Handler {
 	}
 	if deps.Notification != nil {
 		registerNotificationRoutes(mux, deps)
+	}
+	if deps.Export != nil {
+		registerExportRoutes(mux, deps)
 	}
 
 	return withRequestLogging(deps.Logger, mux)
@@ -176,11 +182,22 @@ func withRequestLogging(logger *slog.Logger, next http.Handler) http.Handler {
 		logger.Info("http-запрос",
 			"request_id", requestID,
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", requestLogPath(r.URL.Path),
 			"status", recorder.status,
 			"duration_ms", time.Since(started).Milliseconds(),
 		)
 	})
+}
+
+// requestLogPath редактирует одноразовый токен экспорта: путь
+// /v1/export/{token} попадает в журнал без значения токена. Остальные пути
+// логируются как есть.
+func requestLogPath(path string) string {
+	const exportPrefix = "/v1/export/"
+	if strings.HasPrefix(path, exportPrefix) {
+		return exportPrefix + "{token}"
+	}
+	return path
 }
 
 func requestIDFromRequest(r *http.Request) string {

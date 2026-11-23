@@ -20,6 +20,7 @@ import (
 	"github.com/andr-235/familyspace/core/internal/config"
 	"github.com/andr-235/familyspace/core/internal/csrf"
 	"github.com/andr-235/familyspace/core/internal/database"
+	"github.com/andr-235/familyspace/core/internal/export"
 	"github.com/andr-235/familyspace/core/internal/health"
 	"github.com/andr-235/familyspace/core/internal/healthcheck"
 	"github.com/andr-235/familyspace/core/internal/httpapi"
@@ -126,6 +127,8 @@ func runServe() int {
 
 	access := httpapi.NewSetupAccess(cfg.SetupDevOrigins)
 	sessions := session.New(db.Pool())
+	exportService := export.New(db.Pool(), storageClient)
+	exportLimiter := ratelimit.New(export.CreateAttemptLimit, export.CreateAttemptWindow, time.Now)
 
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Info:    httpapi.Info{Service: serviceName, Version: version, Commit: commit},
@@ -163,12 +166,17 @@ func runServe() int {
 		Notification: &httpapi.NotificationDeps{
 			Service: notification.New(db.Pool()),
 		},
+		Export: &httpapi.ExportDeps{
+			Service: exportService,
+			Limiter: exportLimiter,
+		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	go runSessionCleanup(ctx, sessions, logger)
+	go runExportMaintenance(ctx, exportService, logger)
 
 	if err := server.New(listenAddr, handler, logger, shutdownTimeout).Run(ctx); err != nil {
 		logger.Error("HTTP-сервер завершился с ошибкой", "error", err.Error())
@@ -207,6 +215,47 @@ func runSessionCleanup(ctx context.Context, sessions *session.Service, logger *s
 			return
 		case <-ticker.C:
 			cleanup()
+		}
+	}
+}
+
+// runExportMaintenance сверяет приватный префикс exports/ с PostgreSQL и
+// удаляет истёкшие артефакты. Первый проход выполняется при старте: объект,
+// оставшийся от прерванного процесса, не ждёт следующего часа. Повторный
+// запуск идемпотентен; отказ S3 или PostgreSQL не теряет возможность
+// повторить очистку.
+func runExportMaintenance(ctx context.Context, service *export.Service, logger *slog.Logger) {
+	maintenance := func() {
+		reconcileCtx, reconcileCancel := context.WithTimeout(ctx, export.DefaultReconcileTimeout)
+		removed, err := service.ReconcileOrphans(reconcileCtx)
+		reconcileCancel()
+		if err != nil {
+			logger.Warn("сверка осиротевших объектов экспорта не выполнена", "error", err.Error())
+		} else if removed > 0 {
+			logger.Info("осиротевшие объекты экспорта удалены", "count", removed)
+		}
+
+		cleanupCtx, cleanupCancel := context.WithTimeout(ctx, export.DefaultCleanupTimeout)
+		cleaned, err := service.Cleanup(cleanupCtx)
+		cleanupCancel()
+		if err != nil {
+			logger.Warn("очистка артефактов экспорта не выполнена", "error", err.Error())
+			return
+		}
+		if cleaned > 0 {
+			logger.Info("истёкшие артефакты экспорта удалены", "count", cleaned)
+		}
+	}
+
+	maintenance()
+	ticker := time.NewTicker(export.MaintenanceInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			maintenance()
 		}
 	}
 }

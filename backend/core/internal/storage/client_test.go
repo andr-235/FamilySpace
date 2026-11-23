@@ -169,6 +169,72 @@ func TestCheckBucketAccessDenied(t *testing.T) {
 	assertNoSecrets(t, checkErr.Error(), srv.URL)
 }
 
+// TestListObjectsReadsPages проверяет path-style ListObjectsV2 и разбор
+// страниц: сверка удаляет только ключи, которые действительно перечислены.
+func TestListObjectsReadsPages(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var prefixes []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		prefixes = append(prefixes, r.URL.Query().Get("prefix"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Get("continuation-token") == "" {
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>familyspace-media</Name>
+  <Prefix>exports/</Prefix>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>next-page</NextContinuationToken>
+  <Contents><Key>exports/a.zip</Key><Size>3</Size><LastModified>2026-11-22T10:00:00.000Z</LastModified></Contents>
+</ListBucketResult>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>familyspace-media</Name>
+  <Prefix>exports/</Prefix>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>exports/b.zip</Key><Size>5</Size><LastModified>2026-11-22T11:00:00.000Z</LastModified></Contents>
+</ListBucketResult>`))
+	}))
+	defer srv.Close()
+
+	client, err := New(newTestConfig(srv.URL, "familyspace-media"))
+	if err != nil {
+		t.Fatalf("New() вернул ошибку: %v", err)
+	}
+	items, err := client.ListObjects(context.Background(), "exports/")
+	if err != nil {
+		t.Fatalf("ListObjects() вернул ошибку: %v", err)
+	}
+	if len(items) != 2 || items[0].Key != "exports/a.zip" || items[1].Key != "exports/b.zip" {
+		t.Fatalf("ListObjects() = %+v", items)
+	}
+	if items[0].Size != 3 || items[1].Size != 5 {
+		t.Fatalf("размеры объектов %+v", items)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(prefixes) != 2 || prefixes[0] != "exports/" || prefixes[1] != "exports/" {
+		t.Fatalf("префикс запроса = %v", prefixes)
+	}
+}
+
+func TestListObjectsRejectsEmptyPrefix(t *testing.T) {
+	t.Parallel()
+
+	client, err := New(newTestConfig("http://storage:8333", "familyspace-media"))
+	if err != nil {
+		t.Fatalf("New() вернул ошибку: %v", err)
+	}
+	if _, err := client.ListObjects(context.Background(), ""); err == nil {
+		t.Fatal("ListObjects() принял пустой префикс")
+	}
+}
+
 // TestCheckBucketUnavailable использует закрытый тестовый сервер: запрос
 // завершается транспортной ошибкой, а не ответом S3.
 func TestCheckBucketUnavailable(t *testing.T) {

@@ -20,6 +20,7 @@ import (
 
 	"github.com/andr-235/familyspace/core/internal/auth"
 	"github.com/andr-235/familyspace/core/internal/csrf"
+	"github.com/andr-235/familyspace/core/internal/export"
 	"github.com/andr-235/familyspace/core/internal/health"
 	"github.com/andr-235/familyspace/core/internal/httpapi"
 	"github.com/andr-235/familyspace/core/internal/invitation"
@@ -30,6 +31,7 @@ import (
 	"github.com/andr-235/familyspace/core/internal/recovery"
 	"github.com/andr-235/familyspace/core/internal/session"
 	"github.com/andr-235/familyspace/core/internal/setup"
+	"github.com/andr-235/familyspace/core/internal/storage"
 )
 
 const (
@@ -80,11 +82,24 @@ type setupEnvironment struct {
 	ownerships      *ownership.Service
 	memberships     *membership.Service
 	notifications   *notification.Service
+	exports         *export.Service
+	exportPrefix    string
+	objectStore     *storage.Client
 	issuer          *csrf.Issuer
 	authLimiter     *ratelimit.Limiter
 	recoveryLimiter *ratelimit.Limiter
 	// ownerCSRF — CSRF текущей сессии владельца после setUpOwner.
 	ownerCSRF string
+}
+
+// exportSetup описывает тестовую конфигурацию экспорта: пределы выполнения,
+// уникальный префикс бакета и необязательную обёртку хранилища для имитации
+// отказов S3.
+type exportSetup struct {
+	options      export.Options
+	wrap         func(*storage.Client) export.ObjectStore
+	prefix       string
+	attemptLimit int
 }
 
 // newSetupEnvironment создаёт пустую схему с production-миграциями и поднимает
@@ -104,14 +119,14 @@ func newSetupEnvironmentOn(t *testing.T, schema migratedSchema) *setupEnvironmen
 // newSetupEnvironmentLimited поднимает окружение с заданным лимитом попыток.
 func newSetupEnvironmentLimited(t *testing.T, schema migratedSchema, attemptLimit int) *setupEnvironment {
 	t.Helper()
-	return newSetupEnvironmentWith(t, schema, attemptLimit, &testClock{now: time.Now()}, nil)
+	return newSetupEnvironmentWith(t, schema, attemptLimit, &testClock{now: time.Now()}, nil, nil)
 }
 
 // newSetupEnvironmentOnClock поднимает окружение на существующей схеме с
 // заданными часами. Часы общие для сессий, CSRF и ограничителей.
 func newSetupEnvironmentOnClock(t *testing.T, schema migratedSchema, clock *testClock) *setupEnvironment {
 	t.Helper()
-	return newSetupEnvironmentWith(t, schema, httpapi.SetupAttemptLimit, clock, nil)
+	return newSetupEnvironmentWith(t, schema, httpapi.SetupAttemptLimit, clock, nil, nil)
 }
 
 // newSetupEnvironmentWithIssuerClock создаёт окружение, у которого срок
@@ -119,11 +134,71 @@ func newSetupEnvironmentOnClock(t *testing.T, schema migratedSchema, clock *test
 func newSetupEnvironmentWithIssuerClock(t *testing.T) *setupEnvironment {
 	t.Helper()
 	clock := &testClock{now: time.Now()}
-	return newSetupEnvironmentWith(t, newMigratedSchema(t), httpapi.SetupAttemptLimit, clock, clock.Now)
+	return newSetupEnvironmentWith(t, newMigratedSchema(t), httpapi.SetupAttemptLimit, clock, clock.Now, nil)
+}
+
+// newSetupEnvironmentWithExport поднимает окружение с реальным S3-клиентом и
+// маршрутами экспорта. Остальные интеграционные тесты S3-конфигурацию не
+// требуют и работают без сетевых объектных операций.
+func newSetupEnvironmentWithExport(t *testing.T) *setupEnvironment {
+	t.Helper()
+	return newExportEnvironment(t, export.DefaultOptions(), nil)
+}
+
+// newSetupEnvironmentWithExportAttemptLimit поднимает окружение экспорта с
+// явным пределом создания на аккаунт. Тесты формата и сроков полномочий
+// создают больше архивов, чем допускает продуктовый предел.
+func newSetupEnvironmentWithExportAttemptLimit(t *testing.T, limit int) *setupEnvironment {
+	t.Helper()
+	return newExportEnvironmentLimited(t, export.DefaultOptions(), nil, limit)
+}
+
+// newSetupEnvironmentWithExportOptions поднимает окружение экспорта с явными
+// пределами выполнения.
+func newSetupEnvironmentWithExportOptions(t *testing.T, options export.Options) *setupEnvironment {
+	t.Helper()
+	return newExportEnvironment(t, options, nil)
+}
+
+// newSetupEnvironmentWithExportStore поднимает окружение экспорта, в котором
+// хранилище обёрнуто для имитации отказа или обрыва передачи.
+func newSetupEnvironmentWithExportStore(t *testing.T,
+	wrap func(*storage.Client) export.ObjectStore,
+) *setupEnvironment {
+	t.Helper()
+	return newExportEnvironment(t, export.DefaultOptions(), wrap)
+}
+
+func newExportEnvironment(t *testing.T, options export.Options,
+	wrap func(*storage.Client) export.ObjectStore,
+) *setupEnvironment {
+	t.Helper()
+	return newExportEnvironmentLimited(t, options, wrap, export.CreateAttemptLimit)
+}
+
+func newExportEnvironmentLimited(t *testing.T, options export.Options,
+	wrap func(*storage.Client) export.ObjectStore, attemptLimit int,
+) *setupEnvironment {
+	t.Helper()
+	if options.ObjectKeyPrefix == "" {
+		options.ObjectKeyPrefix = "exports/fs_it-" + randomSuffix(t) + "/"
+	}
+	if !strings.HasSuffix(options.ObjectKeyPrefix, "/") {
+		options.ObjectKeyPrefix += "/"
+	}
+	prefix := options.ObjectKeyPrefix
+	env := newSetupEnvironmentWith(t, newMigratedSchema(t), httpapi.SetupAttemptLimit,
+		&testClock{now: time.Now()}, nil, &exportSetup{
+			options:      options,
+			wrap:         wrap,
+			prefix:       prefix,
+			attemptLimit: attemptLimit,
+		})
+	return env
 }
 
 func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit int,
-	clock *testClock, issuerNow func() time.Time,
+	clock *testClock, issuerNow func() time.Time, exportSetup *exportSetup,
 ) *setupEnvironment {
 	t.Helper()
 	if clock == nil {
@@ -174,11 +249,49 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
 
+	var (
+		objectStore   *storage.Client
+		exportService *export.Service
+		exportLimiter *ratelimit.Limiter
+		exportPrefix  string
+	)
+	if exportSetup != nil {
+		objectStore, err = storage.New(s3Config(t))
+		if err != nil {
+			t.Fatalf("клиент хранилища для экспорта не создан: %v", err)
+		}
+		exportPrefix = exportSetup.prefix
+		var store export.ObjectStore = objectStore
+		if exportSetup.wrap != nil {
+			store = exportSetup.wrap(objectStore)
+		}
+		exportService = export.NewWithOptions(pool, store, clock.Now, exportSetup.options)
+		limit := exportSetup.attemptLimit
+		if limit <= 0 {
+			limit = export.CreateAttemptLimit
+		}
+		exportLimiter = ratelimit.New(limit, export.CreateAttemptWindow, clock.Now)
+		// Тестовые схемы делят бакет с рабочим стеком. Уникальный префикс
+		// ограничивает сверку и очистку только объектами этого теста.
+		prefix := exportSetup.prefix
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			items, err := objectStore.ListObjects(ctx, prefix)
+			if err != nil {
+				return
+			}
+			for _, item := range items {
+				_ = objectStore.DeleteObject(ctx, item.Key)
+			}
+		})
+	}
+
 	checker := health.NewChecker(
 		health.Check{Name: "database", Probe: pool.Ping},
 		health.Check{Name: "storage", Probe: func(context.Context) error { return nil }},
 	)
-	handler := httpapi.NewHandler(httpapi.Deps{
+	deps := httpapi.Deps{
 		Info:    httpapi.Info{Service: "core-api", Version: "test", Commit: "test"},
 		Checker: checker,
 		Logger:  logger,
@@ -211,7 +324,11 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		Notification: &httpapi.NotificationDeps{
 			Service: notificationService,
 		},
-	})
+	}
+	if exportService != nil {
+		deps.Export = &httpapi.ExportDeps{Service: exportService, Limiter: exportLimiter}
+	}
+	handler := httpapi.NewHandler(deps)
 
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -236,6 +353,9 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		ownerships:      ownershipService,
 		memberships:     membershipService,
 		notifications:   notificationService,
+		exports:         exportService,
+		exportPrefix:    exportPrefix,
+		objectStore:     objectStore,
 		issuer:          issuer,
 		authLimiter:     authLimiter,
 		recoveryLimiter: recoveryLimiter,
