@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/andr-235/familyspace/core/internal/accountpurge"
 	"github.com/andr-235/familyspace/core/internal/auth"
 	"github.com/andr-235/familyspace/core/internal/config"
 	"github.com/andr-235/familyspace/core/internal/csrf"
@@ -131,6 +132,9 @@ func runServe() int {
 	exportService := export.New(db.Pool(), storageClient)
 	exportLimiter := ratelimit.New(export.CreateAttemptLimit, export.CreateAttemptWindow, time.Now)
 	deletionService := spacedeletion.New(db.Pool(), storageClient)
+	// Очистка аккаунтов и очистка пространства делят advisory-блокировку
+	// прохода, поэтому запускаются как два независимых цикла.
+	accountPurgeService := accountpurge.New(db.Pool(), storageClient)
 
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Info:    httpapi.Info{Service: serviceName, Version: version, Commit: commit},
@@ -185,6 +189,9 @@ func runServe() int {
 	// Планировщик очистки пространств запускается сразу: незавершённая
 	// очистка после перезапуска продолжается без ожидания тика.
 	go deletionService.Run(ctx, logger)
+	// Очистка аккаунта по сроку 720 часов не зависит от состояния
+	// пространства и тоже продолжается после перезапуска с первого прохода.
+	go accountPurgeService.Run(ctx, logger)
 
 	if err := server.New(listenAddr, handler, logger, shutdownTimeout).Run(ctx); err != nil {
 		logger.Error("HTTP-сервер завершился с ошибкой", "error", err.Error())

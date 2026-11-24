@@ -159,7 +159,7 @@ func (s *Service) lockPass(ctx context.Context) (release func(), acquired bool, 
 	}
 
 	var purgeLocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, purgeLockKey).
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, PurgeLockKey).
 		Scan(&purgeLocked); err != nil {
 		conn.Release()
 		return nil, false, unavailable(err)
@@ -174,19 +174,19 @@ func (s *Service) lockPass(ctx context.Context) (release func(), acquired bool, 
 	var exportLocked bool
 	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, export.ReconcileLockKey).
 		Scan(&exportLocked); err != nil {
-		unlockAdvisory(conn, purgeLockKey)
+		unlockAdvisory(conn, PurgeLockKey)
 		conn.Release()
 		return nil, false, unavailable(err)
 	}
 	if !exportLocked {
-		unlockAdvisory(conn, purgeLockKey)
+		unlockAdvisory(conn, PurgeLockKey)
 		conn.Release()
 		return nil, false, nil
 	}
 
 	return func() {
 		unlockAdvisory(conn, export.ReconcileLockKey)
-		unlockAdvisory(conn, purgeLockKey)
+		unlockAdvisory(conn, PurgeLockKey)
 		conn.Release()
 	}, true, nil
 }

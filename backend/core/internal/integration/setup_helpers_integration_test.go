@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/andr-235/familyspace/core/internal/accountpurge"
 	"github.com/andr-235/familyspace/core/internal/auth"
 	"github.com/andr-235/familyspace/core/internal/csrf"
 	"github.com/andr-235/familyspace/core/internal/export"
@@ -85,6 +86,7 @@ type setupEnvironment struct {
 	notifications   *notification.Service
 	exports         *export.Service
 	deletions       *spacedeletion.Service
+	purge           *accountpurge.Service
 	exportPrefix    string
 	objectStore     *storage.Client
 	issuer          *csrf.Issuer
@@ -305,6 +307,18 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		deletionObjects = objectWriter
 	}
 	deletionService := spacedeletion.NewWithOptions(pool, deletionObjects, clock.Now, deletionOptions)
+
+	// Очистка аккаунтов использует тот же префикс бакета и, при наличии,
+	// обёрнутое хранилище теста: отказы S3 проверяются без подмены PostgreSQL.
+	purgeOptions := accountpurge.DefaultOptions()
+	if exportPrefix != "" {
+		purgeOptions.ObjectPrefix = exportPrefix
+	}
+	var purgeObjects accountpurge.ObjectStore
+	if objectWriter != nil {
+		purgeObjects = objectWriter
+	}
+	accountPurgeService := accountpurge.NewWithOptions(pool, purgeObjects, clock.Now, purgeOptions)
 	deps := httpapi.Deps{
 		Info:    httpapi.Info{Service: "core-api", Version: "test", Commit: "test"},
 		Checker: checker,
@@ -372,6 +386,7 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		notifications:   notificationService,
 		exports:         exportService,
 		deletions:       deletionService,
+		purge:           accountPurgeService,
 		exportPrefix:    exportPrefix,
 		objectStore:     objectStore,
 		issuer:          issuer,
