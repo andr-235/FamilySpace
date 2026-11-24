@@ -48,10 +48,18 @@ func stackHandler(overrides map[string]http.HandlerFunc) http.HandlerFunc {
 		case "/chat/v1/status":
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			io.WriteString(w, `{"service":"chat","status":"ok","checks":[{"name":"database","state":"ok"}]}`)
-		case "/api/does-not-exist", "/chat/does-not-exist", "/api/healthz":
+		case "/api/does-not-exist", "/chat/does-not-exist", "/api/healthz",
+			"/_internal/v1/sessions/validate",
+			"/api/_internal/v1/sessions/validate",
+			"/chat/_internal/v1/sessions/validate":
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `{"code":"not_found","message":"unknown route"}`)
+		case "/chat/v1/session-check":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"code":"unauthenticated","message":"требуется действующая сессия"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -169,6 +177,32 @@ func TestRunChecksNotFoundContract(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `ожидался code "not_found"`) {
 		t.Fatalf("вывод не называет контракт ошибки:\n%s", out.String())
+	}
+}
+
+// TestRunChecksProtectedRouteCacheControl проверяет, что отсутствие no-store на
+// защищённом маршруте обнаруживается: кэширование ответа о сессии недопустимо.
+func TestRunChecksProtectedRouteCacheControl(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(stackHandler(map[string]http.HandlerFunc{
+		"/chat/v1/session-check": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"code":"unauthenticated","message":"требуется сессия"}`)
+		},
+	}))
+	defer server.Close()
+
+	var out bytes.Buffer
+	checks := []check{standardChecks()[9]}
+	code := newRunner(server.URL, time.Second, &out).run(context.Background(), checks)
+
+	if code != 1 {
+		t.Fatalf("run() вернул %d, ожидался 1; вывод:\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "Cache-Control") {
+		t.Fatalf("вывод не называет обязательный Cache-Control:\n%s", out.String())
 	}
 }
 

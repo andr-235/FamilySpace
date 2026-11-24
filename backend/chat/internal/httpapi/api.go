@@ -30,6 +30,9 @@ type Deps struct {
 	Info    Info
 	Checker *health.Checker
 	Logger  *slog.Logger
+	// Session включает защищённые маршруты Chat. nil означает, что они не
+	// публикуются и отвечают JSON 404.
+	Session *SessionDeps
 }
 
 // NewHandler создаёт маршрутизатор со служебными маршрутами сервиса.
@@ -67,6 +70,10 @@ func NewHandler(deps Deps) http.Handler {
 			Checks:  report.Checks,
 		})
 	})
+
+	if deps.Session != nil {
+		registerSessionRoutes(mux, deps)
+	}
 
 	mux.HandleFunc("/", notFound)
 

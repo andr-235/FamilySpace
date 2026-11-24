@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/andr-235/familyspace/chat/internal/config"
+	"github.com/andr-235/familyspace/chat/internal/coresession"
 	"github.com/andr-235/familyspace/chat/internal/database"
 	"github.com/andr-235/familyspace/chat/internal/health"
 	"github.com/andr-235/familyspace/chat/internal/healthcheck"
@@ -70,6 +71,18 @@ func runServe(getenv func(string) string, logOutput io.Writer) int {
 		logger.Error("конфигурация некорректна", "error", err.Error())
 		return 1
 	}
+	// Без адреса Core API и сервисного секрета защищённые маршруты не должны
+	// запускаться: конфигурация проверяется до открытия базы и сервера.
+	if err := cfg.ValidateService(); err != nil {
+		logger.Error("конфигурация некорректна", "error", err.Error())
+		return 1
+	}
+
+	coreClient, err := coresession.New(cfg.CoreAPIURL, cfg.InternalSecret)
+	if err != nil {
+		logger.Error("клиент проверки сессии не создан", "error", err.Error())
+		return 1
+	}
 
 	// Пул создаётся без установки соединения: недоступная база отражается в
 	// готовности, а не в падении процесса. Пул закрывается после остановки
@@ -87,13 +100,18 @@ func runServe(getenv func(string) string, logOutput io.Writer) int {
 		"commit", commit,
 		"addr", listenAddr,
 		// Журналируются только имена параметров, без значений.
-		"parameters", []string{"CHAT_DATABASE_DSN"},
+		"parameters", []string{
+			"CHAT_DATABASE_DSN",
+			config.CoreAPIParameter,
+			config.InternalSecretParameter,
+		},
 	)
 
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Info:    httpapi.Info{Service: serviceName, Version: version, Commit: commit},
 		Checker: newReadinessChecker(db.Check),
 		Logger:  logger,
+		Session: &httpapi.SessionDeps{Validator: coreClient},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -77,6 +77,9 @@ services:
       # Необязательный список локальных origin dev-профиля Vite для мастера
       # настройки. Пустое значение оставляет только production-allowlist.
       CORE_SETUP_DEV_ORIGIN: "${CORE_SETUP_DEV_ORIGIN:-}"
+      # Сервисный секрет внутреннего маршрута Chat → Core. Gateway и PWA его
+      # не получают.
+      SERVICE_INTERNAL_SECRET: "${SERVICE_INTERNAL_SECRET:?Не задан SERVICE_INTERNAL_SECRET. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
     depends_on:
       migrate-core:
         condition: service_completed_successfully
@@ -104,6 +107,9 @@ services:
     command: ["serve"]
     environment:
       CHAT_DATABASE_DSN: "postgres://familyspace_chat:${CHAT_DB_PASSWORD:?Не задан CHAT_DB_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env}@postgres:5432/familyspace_chat?sslmode=disable"
+      # Внутренний адрес Core API и сервисный секрет. Базы Core API у Chat нет.
+      CORE_API_URL: "http://core-api:8080"
+      SERVICE_INTERNAL_SECRET: "${SERVICE_INTERNAL_SECRET:?Не задан SERVICE_INTERNAL_SECRET. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
     depends_on:
       migrate-chat:
         condition: service_completed_successfully
@@ -261,6 +267,8 @@ services:
     environment:
       CHAT_DATABASE_DSN: "postgres://familyspace_chat:${CHAT_DB_PASSWORD:?Не задан CHAT_DB_PASSWORD. Скопируйте .env.example в .env командой Copy-Item .env.example .env}@postgres:5432/familyspace_chat?sslmode=disable"
       CORE_API_URL: "http://core-api:8080"
+      SERVICE_INTERNAL_SECRET: "${SERVICE_INTERNAL_SECRET:?Не задан SERVICE_INTERNAL_SECRET. Скопируйте .env.example в .env командой Copy-Item .env.example .env}"
+      CHAT_API_URL: "http://chat:8080"
       GOFLAGS: "-mod=readonly"
     depends_on:
       postgres:

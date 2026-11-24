@@ -9,6 +9,14 @@ import (
 	"strings"
 )
 
+const (
+	// InternalSecretMinLength и InternalSecretMaxLength ограничивают длину
+	// сервисного секрета внутреннего маршрута. Короткое значение не даёт
+	// достаточной энтропии, чрезмерное не нужно и усложняет диагностику.
+	InternalSecretMinLength = 32
+	InternalSecretMaxLength = 512
+)
+
 // Config содержит проверенные параметры сервиса.
 type Config struct {
 	// DatabaseDSN — строка подключения к базе Core API. Значение проверяется
@@ -18,6 +26,10 @@ type Config struct {
 	// маршрутов настройки. Пустой список означает, что allowlist содержит
 	// только production-адреса.
 	SetupDevOrigins []string
+	// InternalSecret — сервисный секрет внутреннего маршрута Chat → Core.
+	// Подкоманда migrate его не использует, поэтому обязательность проверяется
+	// только при запуске serve.
+	InternalSecret string
 }
 
 // Load читает параметры через getenv и проверяет их.
@@ -30,11 +42,28 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		DatabaseDSN:     strings.TrimSpace(getenv("CORE_DATABASE_DSN")),
 		SetupDevOrigins: devOrigins,
+		InternalSecret:  strings.TrimSpace(getenv("SERVICE_INTERNAL_SECRET")),
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// ValidateInternalSecret проверяет сервисный секрет перед запуском serve.
+// Пустое или слишком короткое значение не допускает старт с незащищённым
+// внутренним маршрутом; ошибка называет параметр, но не его значение.
+func (c Config) ValidateInternalSecret() error {
+	switch {
+	case c.InternalSecret == "":
+		return errors.New("не задан обязательный параметр SERVICE_INTERNAL_SECRET")
+	case len(c.InternalSecret) < InternalSecretMinLength:
+		return fmt.Errorf("SERVICE_INTERNAL_SECRET короче %d байт", InternalSecretMinLength)
+	case len(c.InternalSecret) > InternalSecretMaxLength:
+		return fmt.Errorf("SERVICE_INTERNAL_SECRET длиннее %d байт", InternalSecretMaxLength)
+	default:
+		return nil
+	}
 }
 
 // validate называет параметр, но не раскрывает его значение.

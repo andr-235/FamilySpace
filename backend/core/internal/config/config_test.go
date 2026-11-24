@@ -165,3 +165,48 @@ func TestLoadSetupDevOrigin(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateInternalSecret(t *testing.T) {
+	t.Parallel()
+
+	const secretMarker = "local-only-internal-secret-marker"
+
+	tests := []struct {
+		name      string
+		secret    string
+		wantErr   bool
+		wantInErr string
+	}{
+		{name: "не задан", wantErr: true, wantInErr: "SERVICE_INTERNAL_SECRET"},
+		{name: "короче минимума", secret: strings.Repeat("a", InternalSecretMinLength-1),
+			wantErr: true, wantInErr: "SERVICE_INTERNAL_SECRET"},
+		{name: "минимальная длина", secret: strings.Repeat("a", InternalSecretMinLength)},
+		{name: "длиннее максимума", secret: strings.Repeat("a", InternalSecretMaxLength+1),
+			wantErr: true, wantInErr: "SERVICE_INTERNAL_SECRET"},
+		{name: "маркер не раскрывается", secret: secretMarker},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := (Config{InternalSecret: test.secret}).ValidateInternalSecret()
+			if test.wantErr {
+				if err == nil {
+					t.Fatal("ValidateInternalSecret() принял недопустимый секрет")
+				}
+				if !strings.Contains(err.Error(), test.wantInErr) {
+					t.Fatalf("ошибка %q не называет параметр %s", err, test.wantInErr)
+				}
+				if strings.Contains(err.Error(), secretMarker) {
+					t.Fatalf("ошибка раскрывает значение секрета: %q", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateInternalSecret() вернул ошибку: %v", err)
+			}
+		})
+	}
+}

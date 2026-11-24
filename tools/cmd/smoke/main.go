@@ -45,6 +45,12 @@ type check struct {
 	status   int
 	kind     contentKind
 	validate func(body []byte) error
+	// headers добавляются к запросу; пустое значение не меняет запрос.
+	headers map[string]string
+	// cacheControl, если задано, требует точное значение заголовка ответа.
+	cacheControl string
+	// validateHeaders проверяет заголовки ответа, когда тела недостаточно.
+	validateHeaders func(header http.Header) error
 }
 
 // standardChecks — полная матрица маршрутов задачи 9.1.
@@ -109,6 +115,35 @@ func standardChecks() []check {
 		{
 			name:     "JSON-404: проба Core API не опубликована",
 			path:     "/api/healthz",
+			status:   http.StatusNotFound,
+			kind:     contentJSON,
+			validate: validateNotFound,
+		},
+		{
+			name:         "Chat: защищённый маршрут требует сессию",
+			path:         "/chat/v1/session-check",
+			status:       http.StatusUnauthorized,
+			kind:         contentJSON,
+			validate:     validateErrorCode("unauthenticated"),
+			cacheControl: "no-store",
+		},
+		{
+			name:     "Gateway: внутренний маршрут Core скрыт",
+			path:     "/_internal/v1/sessions/validate",
+			status:   http.StatusNotFound,
+			kind:     contentJSON,
+			validate: validateNotFound,
+		},
+		{
+			name:     "Gateway: внутренний маршрут Core скрыт под /api",
+			path:     "/api/_internal/v1/sessions/validate",
+			status:   http.StatusNotFound,
+			kind:     contentJSON,
+			validate: validateNotFound,
+		},
+		{
+			name:     "Gateway: внутренний маршрут Chat скрыт под /chat",
+			path:     "/chat/_internal/v1/sessions/validate",
 			status:   http.StatusNotFound,
 			kind:     contentJSON,
 			validate: validateNotFound,
@@ -230,6 +265,9 @@ func (r *runner) check(ctx context.Context, item check) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("запрос не создан: %w", err)
 	}
+	for name, value := range item.headers {
+		req.Header.Set(name, value)
+	}
 
 	resp, err := r.client.Do(req)
 	if err != nil {
@@ -265,6 +303,16 @@ func (r *runner) check(ctx context.Context, item check) (string, error) {
 
 	if err := checkContentType(item.kind, mediaType); err != nil {
 		return summary, err
+	}
+	if item.cacheControl != "" {
+		if got := resp.Header.Get("Cache-Control"); got != item.cacheControl {
+			return summary, fmt.Errorf("ожидался Cache-Control %q, получен %q", item.cacheControl, got)
+		}
+	}
+	if item.validateHeaders != nil {
+		if err := item.validateHeaders(resp.Header); err != nil {
+			return summary, err
+		}
 	}
 	if item.validate != nil {
 		if err := item.validate(body); err != nil {
@@ -382,4 +430,22 @@ func validateNotFound(body []byte) error {
 		return errors.New("поле message пустое")
 	}
 	return nil
+}
+
+// validateErrorCode требует конкретный машинный код ошибки и непустое
+// сообщение: текст отказа не должен быть пустым или неразборчивым.
+func validateErrorCode(wantCode string) func([]byte) error {
+	return func(body []byte) error {
+		var envelope errorEnvelope
+		if err := json.Unmarshal(body, &envelope); err != nil {
+			return fmt.Errorf("некорректный JSON: %w", err)
+		}
+		if envelope.Code != wantCode {
+			return fmt.Errorf("ожидался code %q, получен %q", wantCode, envelope.Code)
+		}
+		if strings.TrimSpace(envelope.Message) == "" {
+			return errors.New("поле message пустое")
+		}
+		return nil
+	}
 }

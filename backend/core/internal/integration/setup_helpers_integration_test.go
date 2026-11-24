@@ -47,6 +47,10 @@ const (
 	setupTestLogin    = "owner"
 	setupTestName     = "Владелец"
 	setupTestPassword = "correct horse battery staple"
+
+	// setupInternalSecret — сервисный секрет внутреннего маршрута в тестовом
+	// окружении. Значение не является production-секретом.
+	setupInternalSecret = "local-only-internal-secret-integration-0123456789"
 )
 
 // testClock управляет окном ограничителя попыток в тестах.
@@ -357,6 +361,10 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		},
 		Deletion: &httpapi.DeletionDeps{
 			Service: deletionService,
+		},
+		Internal: &httpapi.InternalDeps{
+			Sessions: sessions,
+			Secret:   setupInternalSecret,
 		},
 	}
 	if exportService != nil {

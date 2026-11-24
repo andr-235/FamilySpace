@@ -85,6 +85,12 @@ func runServe() int {
 		logger.Error("конфигурация некорректна", "error", err.Error())
 		return 1
 	}
+	// Без сервисного секрета внутренний маршрут не должен запускаться:
+	// отсутствующая конфигурация — отказ старта, а не открытый endpoint.
+	if err := cfg.ValidateInternalSecret(); err != nil {
+		logger.Error("конфигурация некорректна", "error", err.Error())
+		return 1
+	}
 
 	// Пул создаётся без установки соединения: недоступная база отражается в
 	// готовности, а не в падении процесса.
@@ -117,6 +123,7 @@ func runServe() int {
 			"S3_ACCESS_KEY",
 			"S3_SECRET_KEY",
 			"S3_BUCKET",
+			"SERVICE_INTERNAL_SECRET",
 		},
 	)
 
@@ -182,6 +189,10 @@ func runServe() int {
 		},
 		Deletion: &httpapi.DeletionDeps{
 			Service: deletionService,
+		},
+		Internal: &httpapi.InternalDeps{
+			Sessions: sessions,
+			Secret:   cfg.InternalSecret,
 		},
 	})
 

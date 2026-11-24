@@ -50,6 +50,9 @@ type Deps struct {
 	// Deletion включает маршруты жизненного цикла удаления пространства. nil
 	// означает JSON 404.
 	Deletion *DeletionDeps
+	// Internal включает внутренний маршрут проверки сессии Chat → Core. nil
+	// означает JSON 404: без зависимости маршрут не публикуется.
+	Internal *InternalDeps
 }
 
 // NewHandler создаёт маршрутизатор со служебными маршрутами сервиса.
@@ -113,6 +116,9 @@ func NewHandler(deps Deps) http.Handler {
 	}
 	if deps.Deletion != nil {
 		registerDeletionRoutes(mux, deps)
+	}
+	if deps.Internal != nil {
+		registerInternalRoutes(mux, deps)
 	}
 
 	return withRequestLogging(deps.Logger, mux)

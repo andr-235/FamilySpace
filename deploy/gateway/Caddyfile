@@ -6,6 +6,17 @@
 :80 {
 	encode gzip
 
+	# Внутренние маршруты сервисов не публикуются. Проверка идёт по
+	# декодированному пути и совпадает с сегментом _internal в любом месте:
+	# это покрывает точные пути без завершающего слеша, повторяющиеся слеши,
+	# dot-segments, percent-encoding и регистр. Правило стоит первым, поэтому
+	# выполняется до reverse_proxy, strip_prefix и SPA-fallback.
+	@internalEndpoints path_regexp (?i)(^|/)(_|%5f)internal(/|$)
+	handle @internalEndpoints {
+		header Content-Type application/json
+		respond `{"code":"not_found","message":"unknown route"}` 404
+	}
+
 	# Core API: /api/v1/info -> /v1/info. Точный /api/v1 тоже уходит в сервис,
 	# поэтому 404 на неизвестный маршрут приходит от него, а не от gateway.
 	@coreApiV1 path /api/v1 /api/v1/*
