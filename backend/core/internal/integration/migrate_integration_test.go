@@ -69,7 +69,7 @@ func TestMigrationsApplyOnEmptySchema(t *testing.T) {
 
 	versions := versionRows(t, ctx, conn, schema.name)
 	if len(versions) != expectedMigrationVersionCount {
-		t.Fatalf("в goose_db_version %d записей, ожидались baseline и 8 применённых версий: %s",
+		t.Fatalf("в goose_db_version %d записей, ожидались baseline и 9 применённых версий: %s",
 			len(versions), describeVersions(versions))
 	}
 	for index, version := range versions {
@@ -337,6 +337,91 @@ func later(a, b time.Time) time.Time {
 		return a
 	}
 	return b
+}
+
+// TestMigrationAuditRetentionDropsLegacyRows проверяет переход 8 → 9 на непустой
+// базе: допустимое событие сохраняется, а исторические строки, которые не
+// проходят закрытый allowlist, удаляются до добавления ограничений. Без этого
+// блок очистки миграция остановилась бы на нарушающей строке.
+func TestMigrationAuditRetentionDropsLegacyRows(t *testing.T) {
+	schema := newTestSchema(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	conn := connect(t, schema.dsn)
+	requireCoreRole(t, conn)
+
+	if err := migrate.Run(ctx, schema.dsn, migrationsUpTo(t, 8), migrationLockTimeout, discardLogger()); err != nil {
+		t.Fatalf("миграции до версии 8 не применились: %s", sanitized(err, schema.dsn))
+	}
+
+	insert := func(event, outcome string, metadata any) string {
+		t.Helper()
+		var id string
+		if err := conn.QueryRow(ctx, `
+			INSERT INTO audit_events (event, outcome, metadata)
+			VALUES ($1, $2, $3::jsonb)
+			RETURNING id::text`, event, outcome, metadata).Scan(&id); err != nil {
+			t.Fatalf("не удалось создать историческое событие %q: %v", event, err)
+		}
+		return id
+	}
+
+	valid := insert("membership_ended", "left", `{"reason":"left"}`)
+	unknownEvent := insert("test.event", "success", `{}`)
+	unknownReason := insert("membership_ended", "left", `{"reason":"manual"}`)
+	nullMetadata := insert("membership_ended", "left", nil)
+	extraKey := insert("ownership_transfer_initiated", "success", `{"target":"second_member","extra":1}`)
+	wrongOutcome := insert("membership_ended", "success", `{"reason":"left"}`)
+
+	if err := migrate.Run(ctx, schema.dsn, migrationsDir(t), migrationLockTimeout, discardLogger()); err != nil {
+		t.Fatalf("миграция 00009 на непустой базе завершилась ошибкой: %s", sanitized(err, schema.dsn))
+	}
+	if version := maxAppliedVersion(t, ctx, conn, schema.name); version != 9 {
+		t.Fatalf("после перехода версия схемы %d, ожидалась 9", version)
+	}
+
+	remaining := map[string]bool{}
+	rows, err := conn.Query(ctx, `SELECT id::text FROM audit_events`)
+	if err != nil {
+		t.Fatalf("не удалось прочитать события аудита: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("не удалось прочитать событие аудита: %v", err)
+		}
+		remaining[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("ошибка чтения событий аудита: %v", err)
+	}
+
+	if !remaining[valid] {
+		t.Fatal("допустимое событие удалено миграцией")
+	}
+	for name, id := range map[string]string{
+		"неизвестное событие":   unknownEvent,
+		"недопустимое значение": unknownReason,
+		"NULL metadata":    nullMetadata,
+		"лишний ключ":      extraKey,
+		"неверный outcome": wrongOutcome,
+	} {
+		if remaining[id] {
+			t.Fatalf("историческое событие (%s) не удалено", name)
+		}
+	}
+	if len(remaining) != 1 {
+		t.Fatalf("осталось %d событий, ожидалось 1", len(remaining))
+	}
+
+	// Ограничения вступили в силу: новое недопустимое событие отклоняется.
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO audit_events (event, outcome, metadata) VALUES ('test.event', 'success', '{}'::jsonb)`); err == nil {
+		t.Fatal("после миграции неизвестное событие принято схемой")
+	}
 }
 
 func earlier(a, b time.Time) time.Time {

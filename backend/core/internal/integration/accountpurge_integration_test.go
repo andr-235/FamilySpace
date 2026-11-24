@@ -65,7 +65,7 @@ func (e *setupEnvironment) insertAuditForMembership(t *testing.T, spaceID, membe
 	var id string
 	if err := e.schema.conn.QueryRow(testContext(t), `
 		INSERT INTO audit_events (at, event, space_id, actor_membership_id, outcome, metadata)
-		VALUES (now(), 'membership_ended', $1, $2, 'excluded', '{}'::jsonb)
+		VALUES (now(), 'membership_ended', $1, $2, 'excluded', '{"reason":"excluded"}'::jsonb)
 		RETURNING id::text`,
 		spaceID, membershipID).Scan(&id); err != nil {
 		t.Fatalf("не удалось создать событие аудита: %v", err)

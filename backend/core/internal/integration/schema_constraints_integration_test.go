@@ -666,8 +666,8 @@ func TestAccountCleanupCascades(t *testing.T) {
 
 	var auditEvent string
 	if err := schema.conn.QueryRow(ctx, `
-		INSERT INTO audit_events (event, space_id, actor_membership_id, outcome)
-		VALUES ('membership.ended', $1, $2, 'success')
+		INSERT INTO audit_events (event, space_id, actor_membership_id, outcome, metadata)
+		VALUES ('membership_ended', $1, $2, 'left', '{"reason":"left"}'::jsonb)
 		RETURNING id`, space, membership).Scan(&auditEvent); err != nil {
 		t.Fatalf("не удалось создать событие аудита: %v", err)
 	}
@@ -846,51 +846,68 @@ func TestAuditEventContractAndMetadata(t *testing.T) {
 		t.Fatalf("ошибка чтения столбцов audit_events: %v", err)
 	}
 
-	validMetadata := []string{
-		`{"reason": "manual", "count": 2, "ok": true}`,
-		`{"slot": 2}`,
-		`{"note": null}`,
+	validMetadata := []struct {
+		event    string
+		outcome  string
+		metadata string
+	}{
+		{"membership_ended", "left", `{"reason":"left"}`},
+		{"membership_ended", "excluded", `{"reason":"excluded"}`},
+		{"ownership_transfer_initiated", "success", `{"target":"second_member"}`},
+		{"ownership_transfer_confirmed", "success", `{"role":"owner"}`},
+		{"ownership_transfer_expired", "success", `{"reason":"expired"}`},
+		{"ownership_transfer_cancelled", "success", `{"reason":"cancelled"}`},
+		{"ownership_transfer_cancelled", "success", `{"by":"owner"}`},
+		{"space_deletion_started", "success", `{"purge_days":720}`},
+		{"space_deletion_cancelled", "success", `{"reason":"cancelled"}`},
+		{"space_purge_started", "success", `{}`},
+		{"owner_recover", "success", `{"source":"local_cli","target":"current_owner"}`},
 	}
-	for _, metadata := range validMetadata {
+	for _, event := range validMetadata {
 		if _, err := schema.conn.Exec(ctx, `
-			INSERT INTO audit_events (event, outcome, metadata) VALUES ('test.event', 'success', $1::jsonb)`,
-			metadata); err != nil {
-			t.Fatalf("допустимый metadata %s отклонён: %v", metadata, err)
+			INSERT INTO audit_events (event, outcome, metadata) VALUES ($1, $2, $3::jsonb)`,
+			event.event, event.outcome, event.metadata); err != nil {
+			t.Fatalf("допустимое событие %s с metadata %s отклонено: %v",
+				event.event, event.metadata, err)
 		}
 	}
 
-	invalidMetadata := []string{
-		`[]`,
-		`"scalar"`,
-		`{"password": "x"}`,
-		`{"token_hash": "abc"}`,
-		`{"recovery_code": "abc"}`,
-		`{"client_ip": "127.0.0.1"}`,
-		`{"user_agent": "test"}`,
-		`{"login": "alice"}`,
-		`{"profile": {"display": "x"}}`,
-		`{"items": [1, 2]}`,
+	invalidMetadata := []struct {
+		name     string
+		event    string
+		outcome  string
+		metadata string
+	}{
+		{"старое значение reason", "membership_ended", "left", `{"reason":"manual"}`},
+		{"лишний ключ", "membership_ended", "left", `{"reason":"left","count":2}`},
+		{"неверный тип значения", "membership_ended", "left", `{"reason":1}`},
+		{"неверная цель передачи", "ownership_transfer_initiated", "success", `{"target":"first_member"}`},
+		{"неверный источник отмены", "ownership_transfer_cancelled", "success", `{"by":"admin"}`},
+		{"неверный срок пространства", "space_deletion_started", "success", `{"purge_days":30}`},
+		{"неполный owner_recover", "owner_recover", "success", `{"source":"local_cli"}`},
+		{"секрет в значении", "membership_ended", "left", `{"reason":"password=not-a-column"}`},
+		{"вложенный объект", "membership_ended", "left", `{"reason":{"value":"left"}}`},
+		{"массив", "membership_ended", "left", `[]`},
+		{"строка", "membership_ended", "left", `"scalar"`},
 	}
-	for _, metadata := range invalidMetadata {
-		metadata := metadata
-		t.Run("metadata "+metadata, func(t *testing.T) {
+	for _, event := range invalidMetadata {
+		event := event
+		t.Run(event.name, func(t *testing.T) {
 			expectExecViolation(t, ctx, schema.conn,
 				"небезопасный metadata аудита", sqlStateCheckViolation, "audit_events_metadata_check",
-				`INSERT INTO audit_events (event, outcome, metadata) VALUES ('test.event', 'success', $1::jsonb)`,
-				metadata)
+				`INSERT INTO audit_events (event, outcome, metadata) VALUES ($1, $2, $3::jsonb)`,
+				event.event, event.outcome, event.metadata)
 		})
 	}
 
+	// Неверный результат события отвергается отдельным ограничением.
+	expectExecViolation(t, ctx, schema.conn,
+		"неверный outcome события", sqlStateCheckViolation, "audit_events_outcome_check",
+		`INSERT INTO audit_events (event, outcome, metadata)
+		 VALUES ('membership_ended', 'success', '{"reason":"left"}'::jsonb)`)
+
 	if got := countRows(t, ctx, schema.conn, `SELECT count(*) FROM audit_events`); got != len(validMetadata) {
 		t.Fatalf("событий аудита %d, ожидалось %d", got, len(validMetadata))
-	}
-
-	// Значения остаются вне возможностей схемы: это ограничение честно
-	// проверяется здесь и остаётся требованием к слою записи задач 9.3–9.4.
-	if _, err := schema.conn.Exec(ctx, `
-		INSERT INTO audit_events (event, outcome, metadata) VALUES ('test.event', 'success', $1::jsonb)`,
-		`{"note": "password=not-a-column"}`); err != nil {
-		t.Fatalf("структурно допустимое значение отклонено неожиданно: %v", err)
 	}
 }
 

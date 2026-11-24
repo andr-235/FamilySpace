@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/andr-235/familyspace/core/internal/accountpurge"
+	"github.com/andr-235/familyspace/core/internal/auditretention"
 	"github.com/andr-235/familyspace/core/internal/auth"
 	"github.com/andr-235/familyspace/core/internal/csrf"
 	"github.com/andr-235/familyspace/core/internal/export"
@@ -87,6 +88,7 @@ type setupEnvironment struct {
 	exports         *export.Service
 	deletions       *spacedeletion.Service
 	purge           *accountpurge.Service
+	audit           *auditretention.Service
 	exportPrefix    string
 	objectStore     *storage.Client
 	issuer          *csrf.Issuer
@@ -319,6 +321,7 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		purgeObjects = objectWriter
 	}
 	accountPurgeService := accountpurge.NewWithOptions(pool, purgeObjects, clock.Now, purgeOptions)
+	auditRetentionService := auditretention.NewWithOptions(pool, clock.Now, auditretention.DefaultOptions())
 	deps := httpapi.Deps{
 		Info:    httpapi.Info{Service: "core-api", Version: "test", Commit: "test"},
 		Checker: checker,
@@ -387,6 +390,7 @@ func newSetupEnvironmentWith(t *testing.T, schema migratedSchema, attemptLimit i
 		exports:         exportService,
 		deletions:       deletionService,
 		purge:           accountPurgeService,
+		audit:           auditRetentionService,
 		exportPrefix:    exportPrefix,
 		objectStore:     objectStore,
 		issuer:          issuer,

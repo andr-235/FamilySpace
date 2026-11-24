@@ -330,6 +330,7 @@ var domainTableSpecs = map[string]tableSpec{
 		},
 		Indexes: []string{
 			"audit_events_actor_membership_id_idx",
+			"audit_events_at_idx",
 			"audit_events_pkey",
 			"audit_events_space_id_idx",
 		},

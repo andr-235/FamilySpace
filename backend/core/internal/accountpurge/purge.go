@@ -410,16 +410,18 @@ func (s *Service) purgeRows(ctx context.Context, accountID string, keys []string
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var (
-		state string
-		dueAt *time.Time
+		state       string
+		dueAt       *time.Time
+		login       string
+		displayName string
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT state, purge_due_at
+		SELECT state, purge_due_at, login, display_name
 		FROM accounts
 		WHERE id = $1
 		FOR UPDATE`,
 		accountID,
-	).Scan(&state, &dueAt)
+	).Scan(&state, &dueAt, &login, &displayName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Аккаунт уже очищен другим проходом или удалён вместе с пространством.
 		return false, nil
@@ -429,6 +431,52 @@ func (s *Service) purgeRows(ctx context.Context, accountID string, keys []string
 	}
 	if state != "pending_deletion" || dueAt == nil || now.Before(*dueAt) {
 		return false, nil
+	}
+
+	// Событие окончания членства этого аккаунта удаляется досрочно: в
+	// пространстве на двух участников роль, время и причина прямо указывают на
+	// человека даже после обнуления ссылки. Собственный выход опознаётся по
+	// actor_membership_id и не зависит от совпадения времени; исключение
+	// записано от лица владельца, поэтому опознаётся по пространству и точному
+	// ended_at, который слой записи берёт из той же переменной. Остальные
+	// события сохраняют только ролевой контекст и ограничены сроком 90 суток.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM audit_events a
+		USING memberships m
+		WHERE m.account_id = $1
+		  AND a.space_id = m.space_id
+		  AND a.event = 'membership_ended'
+		  AND (
+			(a.outcome = 'left' AND a.actor_membership_id = m.id)
+			OR (a.outcome = 'excluded' AND a.at = m.ended_at)
+		  )`,
+		accountID,
+	); err != nil {
+		return false, unavailable(err)
+	}
+
+	// Строки, записанные до строгого allowlist, могли содержать логин, имя,
+	// account_id или id членства в metadata. Такие события удаляются целиком:
+	// обезличить значение, не зная его смысла, нельзя.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM audit_events a
+		USING memberships m
+		WHERE m.account_id = $1
+		  AND a.space_id = m.space_id
+		  AND a.metadata IS NOT NULL
+		  AND (
+			(length($2) > 0 AND position(lower($2) in lower(a.metadata::text)) > 0)
+			OR (length($3) > 0 AND position(lower($3) in lower(a.metadata::text)) > 0)
+			OR position($1::text in a.metadata::text) > 0
+			OR EXISTS (
+				SELECT 1 FROM memberships mm
+				WHERE mm.account_id = $1
+				  AND position(mm.id::text in a.metadata::text) > 0
+			)
+		  )`,
+		accountID, login, displayName,
+	); err != nil {
+		return false, unavailable(err)
 	}
 
 	// Персональные ссылки аудита обнуляются до удаления членств. Внешний ключ

@@ -82,12 +82,12 @@ func TestMigrationBackfillsAuthorAliasSeq(t *testing.T) {
 		t.Fatalf("не удалось создать очищенное пространство: %v", err)
 	}
 
-	// 3. Применяются недостающие миграции 00006–00008.
+	// 3. Применяются недостающие миграции 00006–00009.
 	if err := migrate.Run(ctx, schema.dsn, migrationsDir(t), migrationLockTimeout, discardLogger()); err != nil {
-		t.Fatalf("миграции 00006–00008 не применились к непустым данным: %s", sanitized(err, schema.dsn))
+		t.Fatalf("миграции 00006–00009 не применились к непустым данным: %s", sanitized(err, schema.dsn))
 	}
-	if version := maxAppliedVersion(t, ctx, conn, schema.name); version != 8 {
-		t.Fatalf("после перехода версия схемы %d, ожидалась 8", version)
+	if version := maxAppliedVersion(t, ctx, conn, schema.name); version != 9 {
+		t.Fatalf("после перехода версия схемы %d, ожидалась 9", version)
 	}
 	if !authorAliasColumnExists(t, ctx, conn, schema.name) {
 		t.Fatal("после миграции 00006 нет столбца spaces.author_alias_seq")

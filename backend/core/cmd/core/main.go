@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/andr-235/familyspace/core/internal/accountpurge"
+	"github.com/andr-235/familyspace/core/internal/auditretention"
 	"github.com/andr-235/familyspace/core/internal/auth"
 	"github.com/andr-235/familyspace/core/internal/config"
 	"github.com/andr-235/familyspace/core/internal/csrf"
@@ -135,6 +136,9 @@ func runServe() int {
 	// Очистка аккаунтов и очистка пространства делят advisory-блокировку
 	// прохода, поэтому запускаются как два независимых цикла.
 	accountPurgeService := accountpurge.New(db.Pool(), storageClient)
+	// Очистка аудита по сроку не пересекается с очисткой аккаунта и
+	// пространства: она удаляет только собственные строки audit_events.
+	auditRetentionService := auditretention.New(db.Pool())
 
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Info:    httpapi.Info{Service: serviceName, Version: version, Commit: commit},
@@ -192,6 +196,9 @@ func runServe() int {
 	// Очистка аккаунта по сроку 720 часов не зависит от состояния
 	// пространства и тоже продолжается после перезапуска с первого прохода.
 	go accountPurgeService.Run(ctx, logger)
+	// Срок хранения аудита — 90 суток; просроченные события удаляются сразу
+	// после старта и далее периодически.
+	go auditRetentionService.Run(ctx, logger)
 
 	if err := server.New(listenAddr, handler, logger, shutdownTimeout).Run(ctx); err != nil {
 		logger.Error("HTTP-сервер завершился с ошибкой", "error", err.Error())
