@@ -34,11 +34,12 @@ func registerInvitationRoutes(mux *http.ServeMux, deps Deps) {
 	handlers := invitationHandlers{deps: deps}
 
 	mux.HandleFunc("POST /v1/invitations", handlers.create)
+	mux.HandleFunc("GET /v1/invitations/current", handlers.current)
 	mux.HandleFunc("DELETE /v1/invitations/current", handlers.revoke)
 	mux.HandleFunc("POST /v1/invitations/activate", handlers.activate)
 
 	mux.HandleFunc("/v1/invitations", setupMethodNotAllowed(http.MethodPost))
-	mux.HandleFunc("/v1/invitations/current", setupMethodNotAllowed(http.MethodDelete))
+	mux.HandleFunc("/v1/invitations/current", setupMethodNotAllowed(http.MethodGet+", "+http.MethodDelete))
 	mux.HandleFunc("/v1/invitations/activate", setupMethodNotAllowed(http.MethodPost))
 }
 
@@ -94,6 +95,51 @@ func (h invitationHandlers) create(w http.ResponseWriter, r *http.Request) {
 		"token":      created.Token,
 		"created_at": created.CreatedAt,
 		"expires_at": created.ExpiresAt,
+	})
+}
+
+// current возвращает актуальное состояние приглашения без сырого токена.
+// Просроченное, использованное, отозванное или заменённое приглашение не
+// выдаётся как действующее; чтение ничего не создаёт и не продлевает.
+func (h invitationHandlers) current(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.deps.Auth == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "сервис временно недоступен")
+		return
+	}
+	auth := authHandlers{deps: h.deps}
+	principal, ok := auth.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if principal.Scope != session.ScopeFull || !principal.IsOwner {
+		writeError(w, http.StatusForbidden, "forbidden", "действие доступно только владельцу пространства")
+		return
+	}
+	if h.deps.Invitation.Service == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "сервис временно недоступен")
+		return
+	}
+
+	current, err := h.deps.Invitation.Service.Current(r.Context(), invitation.Actor{
+		AccountID:    principal.AccountID,
+		MembershipID: principal.MembershipID,
+		SpaceID:      principal.SpaceID,
+	})
+	if err != nil {
+		h.writeServiceError(w, err, "состояние приглашения не получено")
+		return
+	}
+	if current == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"invitation": nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"invitation": map[string]any{
+			"status":     current.Status,
+			"created_at": current.CreatedAt,
+			"expires_at": current.ExpiresAt,
+		},
 	})
 }
 
@@ -190,8 +236,14 @@ func (h invitationHandlers) activate(w http.ResponseWriter, r *http.Request) {
 
 	clearSetupCookie(w, r, csrf.CookieName)
 
+	recoveryCodes := make([]string, 0, len(activated.RecoveryCodes))
+	for _, code := range activated.RecoveryCodes {
+		recoveryCodes = append(recoveryCodes, code.Display())
+	}
+
 	// Транзакция уже зафиксирована. Отказ выдачи сессии не отменяет аккаунт и
-	// членство: пользователь входит обычным способом.
+	// членство: пользователь входит обычным способом, а коды всё равно
+	// возвращаются один раз.
 	tokens, err := h.deps.Invitation.Sessions.Issue(r.Context(), activated.AccountID, session.ScopeFull)
 	if err != nil {
 		h.deps.Logger.Warn("сессия активированного участника не создана", "error", err.Error())
@@ -199,6 +251,7 @@ func (h invitationHandlers) activate(w http.ResponseWriter, r *http.Request) {
 			"status":                    "activated",
 			"session_issued":            false,
 			"reauthentication_required": true,
+			"recovery_codes":            recoveryCodes,
 		})
 		return
 	}
@@ -211,6 +264,7 @@ func (h invitationHandlers) activate(w http.ResponseWriter, r *http.Request) {
 			"status":                    "activated",
 			"session_issued":            false,
 			"reauthentication_required": true,
+			"recovery_codes":            recoveryCodes,
 		})
 		return
 	}
@@ -219,6 +273,7 @@ func (h invitationHandlers) activate(w http.ResponseWriter, r *http.Request) {
 	response := activationResponse{
 		loginResponse: newLoginResponse(principal, tokens.CSRFToken),
 		SessionIssued: true,
+		RecoveryCodes: recoveryCodes,
 	}
 	response.Status = "activated"
 	writeJSON(w, http.StatusCreated, response)
@@ -234,10 +289,12 @@ type activationRequest struct {
 	Password    string `json:"password"`
 }
 
-// activationResponse добавляет к обычному ответу входа признак выдачи сессии.
+// activationResponse добавляет к обычному ответу входа признак выдачи сессии
+// и одноразовый набор резервных кодов.
 type activationResponse struct {
 	loginResponse
-	SessionIssued bool `json:"session_issued"`
+	SessionIssued bool     `json:"session_issued"`
+	RecoveryCodes []string `json:"recovery_codes"`
 }
 
 // writeServiceError переводит ошибки сервиса в безопасные HTTP-ответы без

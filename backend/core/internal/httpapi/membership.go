@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/andr-235/familyspace/core/internal/membership"
+	"github.com/andr-235/familyspace/core/internal/session"
 )
 
 // MembershipDeps — зависимости маршрутов выхода и исключения.
@@ -19,15 +20,62 @@ type MembershipDeps struct {
 func registerMembershipRoutes(mux *http.ServeMux, deps Deps) {
 	handlers := membershipHandlers{deps: deps}
 
+	mux.HandleFunc("GET /v1/members", handlers.list)
 	mux.HandleFunc("POST /v1/membership/leave", handlers.leave)
 	mux.HandleFunc("DELETE /v1/members/{id}", handlers.remove)
 
+	mux.HandleFunc("/v1/members", setupMethodNotAllowed(http.MethodGet))
 	mux.HandleFunc("/v1/membership/leave", setupMethodNotAllowed(http.MethodPost))
 	mux.HandleFunc("/v1/members/{id}", setupMethodNotAllowed(http.MethodDelete))
 }
 
 type membershipHandlers struct {
 	deps Deps
+}
+
+// list возвращает действующий состав пространства без чужих логинов. Чтение
+// доступно владельцу и участнику; export_only получает 403.
+func (h membershipHandlers) list(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.deps.Auth == nil || h.deps.Membership == nil || h.deps.Membership.Service == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "сервис временно недоступен")
+		return
+	}
+	auth := authHandlers{deps: h.deps}
+	principal, ok := auth.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if principal.Scope != session.ScopeFull {
+		writeError(w, http.StatusForbidden, "forbidden", "состав доступен только действующим участникам")
+		return
+	}
+
+	members, err := h.deps.Membership.Service.List(r.Context(), membership.Actor{
+		AccountID:    principal.AccountID,
+		MembershipID: principal.MembershipID,
+		SpaceID:      principal.SpaceID,
+	})
+	if err != nil {
+		h.writeServiceError(w, err, "состав пространства не получен")
+		return
+	}
+
+	payload := make([]memberPayload, 0, len(members))
+	for _, member := range members {
+		payload = append(payload, memberPayload{
+			ID:          member.MembershipID,
+			DisplayName: member.DisplayName,
+			Role:        member.Role,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"members": payload})
+}
+
+type memberPayload struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
 }
 
 // leave завершает собственное членство обычного участника. Владелец получает

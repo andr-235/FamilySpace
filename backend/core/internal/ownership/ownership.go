@@ -69,6 +69,13 @@ type Transfer struct {
 	ExpiresAt        time.Time
 }
 
+// Current — действующая передача без идентификаторов участников.
+type Current struct {
+	Status      string
+	RequestedAt time.Time
+	ExpiresAt   time.Time
+}
+
 // CancelOutcome — результат DELETE /v1/ownership-transfer.
 type CancelOutcome string
 

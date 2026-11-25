@@ -18,6 +18,7 @@ import (
 
 	"github.com/andr-235/familyspace/core/internal/account"
 	"github.com/andr-235/familyspace/core/internal/password"
+	"github.com/andr-235/familyspace/core/internal/recovery"
 )
 
 const (
@@ -76,15 +77,24 @@ type Activation struct {
 	Password    string
 }
 
-// Activated — строки, созданные одной транзакцией активации.
+// Activated — строки, созданные одной транзакцией активации. RecoveryCodes —
+// единственный экземпляр сырых кодов нового аккаунта.
 type Activated struct {
-	AccountID    string
-	MembershipID string
-	SpaceID      string
-	Login        string
-	DisplayName  string
-	AuthorAlias  string
-	JoinedAt     time.Time
+	AccountID     string
+	MembershipID  string
+	SpaceID       string
+	Login         string
+	DisplayName   string
+	AuthorAlias   string
+	JoinedAt      time.Time
+	RecoveryCodes []recovery.Code
+}
+
+// Current — действующее приглашение пространства без сырого токена.
+type Current struct {
+	Status    string
+	CreatedAt time.Time
+	ExpiresAt time.Time
 }
 
 // Normalize проверяет формат токена, нормализует логин и отображаемое имя и

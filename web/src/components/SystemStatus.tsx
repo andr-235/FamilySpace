@@ -8,10 +8,10 @@ export default function SystemStatus() {
   const chat = useServiceStatus(CHAT_STATUS_URL)
 
   return (
-    <main className="app">
-      <header className="app-header">
+    <main className="page">
+      <header className="page__header">
         <h1>FamilySpace</h1>
-        <p className="app-subtitle">Состояние системы</p>
+        <p className="page__lead">Состояние системы</p>
       </header>
 
       <div className="service-grid">

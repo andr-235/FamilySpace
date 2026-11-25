@@ -109,10 +109,12 @@ var domainTableSpecs = map[string]tableSpec{
 			{Name: "absolute_expires_at", Type: "timestamp with time zone", NotNull: true},
 			{Name: "revoked_at", Type: "timestamp with time zone", NotNull: false},
 			{Name: "revoked_reason", Type: "text", NotNull: false},
+			{Name: "csrf_scheme", Type: "text", NotNull: true},
 		},
 		Constraints: []string{
 			"sessions_account_id_fkey",
 			"sessions_activity_check",
+			"sessions_csrf_scheme_check",
 			"sessions_csrf_token_hash_check",
 			"sessions_expiry_check",
 			"sessions_last_seen_check",

@@ -54,6 +54,7 @@ func registerAuthRoutes(mux *http.ServeMux, deps Deps) {
 	handlers := authHandlers{deps: deps}
 
 	mux.HandleFunc("GET /v1/auth/csrf", handlers.issueCSRF)
+	mux.HandleFunc("GET /v1/auth/session/csrf", handlers.sessionCSRF)
 	mux.HandleFunc("POST /v1/auth/login", handlers.login)
 	mux.HandleFunc("POST /v1/auth/logout", handlers.logout)
 	mux.HandleFunc("POST /v1/auth/password", handlers.changePassword)
@@ -63,6 +64,7 @@ func registerAuthRoutes(mux *http.ServeMux, deps Deps) {
 	mux.HandleFunc("GET /v1/me", handlers.me)
 
 	mux.HandleFunc("/v1/auth/csrf", setupMethodNotAllowed(http.MethodGet))
+	mux.HandleFunc("/v1/auth/session/csrf", setupMethodNotAllowed(http.MethodGet))
 	mux.HandleFunc("/v1/auth/login", setupMethodNotAllowed(http.MethodPost))
 	mux.HandleFunc("/v1/auth/logout", setupMethodNotAllowed(http.MethodPost))
 	mux.HandleFunc("/v1/auth/password", setupMethodNotAllowed(http.MethodPost))
@@ -95,6 +97,42 @@ func (h authHandlers) issueCSRF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setSetupCookie(w, r, csrf.CookieName, value, int(csrf.TTL/time.Second))
+	writeJSON(w, http.StatusOK, map[string]string{"csrf_token": token})
+}
+
+// sessionCSRF возвращает производный CSRF действующей сессии. Это GET, но он
+// при наличии Origin проверяется по тому же allowlist; отсутствие Origin не
+// ломает same-origin переход после перезагрузки. Маршрут не создаёт сессию и
+// не продлевает абсолютный срок.
+func (h authHandlers) sessionCSRF(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !h.available(w, r) || !h.allowOptionalOrigin(w, r) {
+		return
+	}
+	if h.deps.Auth == nil || h.deps.Auth.Sessions == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "сервис временно недоступен")
+		return
+	}
+	principal, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	cookie, err := r.Cookie(session.CookieName)
+	if err != nil || cookie.Value == "" {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "требуется действующая сессия")
+		return
+	}
+
+	token, err := h.deps.Auth.Sessions.RecoverCSRF(r.Context(), principal, cookie.Value)
+	switch {
+	case errors.Is(err, session.ErrInvalid):
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "требуется действующая сессия")
+		return
+	case err != nil:
+		h.deps.Logger.Error("csrf сессии не восстановлен", "error", err.Error())
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "сервис временно недоступен")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"csrf_token": token})
 }
 
@@ -273,6 +311,22 @@ func (h authHandlers) requireOrigin(w http.ResponseWriter, r *http.Request) bool
 	if len(origins) != 1 || !h.deps.Auth.Access.AllowsOrigin(origins[0]) {
 		writeError(w, http.StatusForbidden, "origin_not_allowed",
 			"изменяющий запрос должен приходить с разрешённого локального origin")
+		return false
+	}
+	return true
+}
+
+// allowOptionalOrigin требует ровно один разрешённый Origin, если он передан.
+// GET после перезагрузки может не содержать Origin; ослабления для изменяющих
+// запросов это не создаёт, потому что они используют requireOrigin.
+func (h authHandlers) allowOptionalOrigin(w http.ResponseWriter, r *http.Request) bool {
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) != 1 || !h.deps.Auth.Access.AllowsOrigin(origins[0]) {
+		writeError(w, http.StatusForbidden, "origin_not_allowed",
+			"запрос должен приходить с разрешённого локального origin")
 		return false
 	}
 	return true

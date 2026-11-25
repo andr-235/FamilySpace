@@ -37,7 +37,7 @@ check(
   (html.match(/<link rel="manifest" href="\/manifest\.webmanifest">/g) ?? []).length === 1,
   'index.html: ровно одна ссылка на /manifest.webmanifest',
 )
-check(/<meta name="theme-color" content="#1f2933"\s*\/?>/.test(html), 'index.html: theme-color #1f2933')
+check(/<meta name="theme-color" content="#FAF7F2"\s*\/?>/.test(html), 'index.html: theme-color #FAF7F2')
 check(
   (html.match(/<link rel="icon"[^>]*href="\/icons\/familyspace-192\.png"/g) ?? []).length === 1,
   'index.html: иконка вкладки указывает на существующий PNG',
@@ -65,8 +65,8 @@ if (manifest) {
     start_url: '/',
     scope: '/',
     display: 'standalone',
-    theme_color: '#1f2933',
-    background_color: '#f5f7fa',
+    theme_color: '#FAF7F2',
+    background_color: '#FAF7F2',
   }
   for (const [field, value] of Object.entries(expected)) {
     check(manifest[field] === value, `manifest.${field} = ${JSON.stringify(value)}`)
@@ -107,7 +107,7 @@ check(
   'sw.js: navigation fallback на index.html',
 )
 check(
-  sw.includes('denylist:[/^\\/(?:api|chat)(?:\\/|$)/]'),
+  sw.includes('denylist:[/^\\/api(?:\\/|$)/') && sw.includes('/^\\/chat(?:\\/|$)/'),
   'sw.js: denylist /api и /chat встроен в navigation fallback',
 )
 
@@ -118,6 +118,8 @@ check(
   precacheUrls.some((url) => url.endsWith('.js')) && precacheUrls.some((url) => url.endsWith('.css')),
   'sw.js: JS и CSS оболочки в precache',
 )
+const fontEntries = precacheUrls.filter((url) => url.endsWith('.woff2'))
+check(fontEntries.length >= 3, `sw.js: локальные WOFF2 в precache (${fontEntries.length} записей)`)
 const apiEntries = precacheUrls.filter((url) => /^(?:\/)?(?:api|chat)(?:\/|$)/.test(url))
 check(apiEntries.length === 0, 'sw.js: в precache нет ни одного пути /api или /chat')
 check(
@@ -138,6 +140,15 @@ check(
 const assetFiles = existsSync(join(dist, 'assets')) ? readdirSync(join(dist, 'assets')) : []
 check(assetFiles.some((name) => name.endsWith('.js')), 'dist/assets: JS приложения')
 check(assetFiles.some((name) => name.endsWith('.css')), 'dist/assets: CSS приложения')
+const fontFiles = assetFiles.filter((name) => name.endsWith('.woff2'))
+check(fontFiles.length >= 3, `dist/assets: локальные шрифты WOFF2 (${fontFiles.length} файлов)`)
+for (const name of fontFiles) {
+  const bytes = readDist(`assets/${name}`)
+  check(
+    bytes !== null && bytes.subarray(0, 4).toString('latin1') === 'wOF2',
+    `dist/assets: ${name} — настоящий WOFF2`,
+  )
+}
 check(
   assetFiles.every((name) => !/^(?:api|chat)(?:[.-]|$)/i.test(name)),
   'dist/assets: нет файлов, относящихся к API',
@@ -145,9 +156,14 @@ check(
 
 const builtCss = assetFiles.filter((name) => name.endsWith('.css')).map((name) => readDist(`assets/${name}`)?.toString('utf8') ?? '').join('\n')
 if (manifest) {
+  const css = builtCss.toLowerCase()
   check(
-    builtCss.includes(manifest.background_color) && builtCss.includes('#1f2933'),
-    `CSS сборки: цвета манифеста (${manifest.background_color}, #1f2933) присутствуют в оформлении`,
+    css.includes(manifest.background_color.toLowerCase()) && css.includes('#faf7f2'),
+    `CSS сборки: canvas ${manifest.background_color} присутствует в оформлении`,
+  )
+  check(
+    fontFiles.every((name) => builtCss.includes(name)),
+    'CSS сборки: каждая локальная гарнитура подключена из assets',
   )
 }
 

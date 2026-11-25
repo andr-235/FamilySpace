@@ -32,8 +32,8 @@ func TestLifecycleRoutesMethodNotAllowed(t *testing.T) {
 		path   string
 		allow  string
 	}{
-		{method: http.MethodGet, path: "/v1/ownership-transfer", allow: "POST, DELETE"},
-		{method: http.MethodPut, path: "/v1/ownership-transfer", allow: "POST, DELETE"},
+		{method: http.MethodPut, path: "/v1/ownership-transfer", allow: "GET, POST, DELETE"},
+		{method: http.MethodPatch, path: "/v1/ownership-transfer", allow: "GET, POST, DELETE"},
 		{method: http.MethodGet, path: "/v1/ownership-transfer/confirm", allow: http.MethodPost},
 		{method: http.MethodDelete, path: "/v1/ownership-transfer/confirm", allow: http.MethodPost},
 		{method: http.MethodGet, path: "/v1/membership/leave", allow: http.MethodPost},

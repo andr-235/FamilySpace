@@ -30,8 +30,8 @@ func TestInvitationRoutesMethodNotAllowed(t *testing.T) {
 	}{
 		{method: http.MethodGet, path: "/v1/invitations", allow: http.MethodPost},
 		{method: http.MethodPut, path: "/v1/invitations", allow: http.MethodPost},
-		{method: http.MethodPost, path: "/v1/invitations/current", allow: http.MethodDelete},
-		{method: http.MethodGet, path: "/v1/invitations/current", allow: http.MethodDelete},
+		{method: http.MethodPost, path: "/v1/invitations/current", allow: http.MethodGet + ", " + http.MethodDelete},
+		{method: http.MethodPut, path: "/v1/invitations/current", allow: http.MethodGet + ", " + http.MethodDelete},
 		{method: http.MethodGet, path: "/v1/invitations/activate", allow: http.MethodPost},
 		{method: http.MethodDelete, path: "/v1/invitations/activate", allow: http.MethodPost},
 	}

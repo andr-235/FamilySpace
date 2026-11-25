@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/andr-235/familyspace/core/internal/ownership"
+	"github.com/andr-235/familyspace/core/internal/session"
 )
 
 // OwnershipDeps — зависимости маршрутов передачи владения.
@@ -18,17 +19,58 @@ type OwnershipDeps struct {
 func registerOwnershipRoutes(mux *http.ServeMux, deps Deps) {
 	handlers := ownershipHandlers{deps: deps}
 
+	mux.HandleFunc("GET /v1/ownership-transfer", handlers.current)
 	mux.HandleFunc("POST /v1/ownership-transfer", handlers.initiate)
 	mux.HandleFunc("POST /v1/ownership-transfer/confirm", handlers.confirm)
 	mux.HandleFunc("DELETE /v1/ownership-transfer", handlers.cancel)
 
 	mux.HandleFunc("/v1/ownership-transfer",
-		setupMethodNotAllowed(http.MethodPost+", "+http.MethodDelete))
+		setupMethodNotAllowed(http.MethodGet+", "+http.MethodPost+", "+http.MethodDelete))
 	mux.HandleFunc("/v1/ownership-transfer/confirm", setupMethodNotAllowed(http.MethodPost))
 }
 
 type ownershipHandlers struct {
 	deps Deps
+}
+
+// current возвращает состояние действующей передачи обеим сторонам без
+// идентификаторов. export_only получает 403; просроченная передача — null.
+func (h ownershipHandlers) current(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.deps.Auth == nil || h.deps.Ownership == nil || h.deps.Ownership.Service == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "сервис временно недоступен")
+		return
+	}
+	auth := authHandlers{deps: h.deps}
+	principal, ok := auth.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if principal.Scope != session.ScopeFull {
+		writeError(w, http.StatusForbidden, "forbidden", "передача доступна только действующим участникам")
+		return
+	}
+
+	current, err := h.deps.Ownership.Service.Current(r.Context(), ownership.Actor{
+		AccountID:    principal.AccountID,
+		MembershipID: principal.MembershipID,
+		SpaceID:      principal.SpaceID,
+	})
+	if err != nil {
+		h.writeServiceError(w, err, "состояние передачи не получено")
+		return
+	}
+	if current == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"transfer": nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"transfer": map[string]any{
+			"status":       current.Status,
+			"requested_at": current.RequestedAt,
+			"expires_at":   current.ExpiresAt,
+		},
+	})
 }
 
 // initiate создаёт pending-передачу. Текущий владелец подтверждает пароль;

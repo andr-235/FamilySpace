@@ -69,7 +69,7 @@ func TestMigrationsApplyOnEmptySchema(t *testing.T) {
 
 	versions := versionRows(t, ctx, conn, schema.name)
 	if len(versions) != expectedMigrationVersionCount {
-		t.Fatalf("в goose_db_version %d записей, ожидались baseline и 9 применённых версий: %s",
+		t.Fatalf("в goose_db_version %d записей, ожидались baseline и 10 применённых версий: %s",
 			len(versions), describeVersions(versions))
 	}
 	for index, version := range versions {
@@ -376,10 +376,10 @@ func TestMigrationAuditRetentionDropsLegacyRows(t *testing.T) {
 	wrongOutcome := insert("membership_ended", "success", `{"reason":"left"}`)
 
 	if err := migrate.Run(ctx, schema.dsn, migrationsDir(t), migrationLockTimeout, discardLogger()); err != nil {
-		t.Fatalf("миграция 00009 на непустой базе завершилась ошибкой: %s", sanitized(err, schema.dsn))
+		t.Fatalf("миграции 00009–00010 на непустой базе завершились ошибкой: %s", sanitized(err, schema.dsn))
 	}
-	if version := maxAppliedVersion(t, ctx, conn, schema.name); version != 9 {
-		t.Fatalf("после перехода версия схемы %d, ожидалась 9", version)
+	if version := maxAppliedVersion(t, ctx, conn, schema.name); version != 10 {
+		t.Fatalf("после перехода версия схемы %d, ожидалась 10", version)
 	}
 
 	remaining := map[string]bool{}

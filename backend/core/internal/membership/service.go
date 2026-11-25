@@ -229,6 +229,73 @@ func (s *Service) Remove(ctx context.Context, actor Actor, targetMembershipID st
 	})
 }
 
+// List возвращает действующий состав пространства: идентификатор членства,
+// отображаемое имя и роль. Логин и account_id в ответ не входят. Чтение
+// доступно обоим действующим членствам, включая пространство в
+// pending_deletion; завершённые членства не показываются.
+func (s *Service) List(ctx context.Context, actor Actor) ([]Member, error) {
+	var spaceState string
+	err := s.pool.QueryRow(ctx, `
+		SELECT state FROM spaces WHERE id = $1`,
+		actor.SpaceID,
+	).Scan(&spaceState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotActiveMember
+	}
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	if spaceState != spaceStateActive && spaceState != spaceStatePendingDeletion {
+		return nil, ErrSpaceNotActive
+	}
+
+	var active bool
+	err = s.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM memberships m
+			JOIN accounts a ON a.id = m.account_id
+			WHERE m.id = $1 AND m.space_id = $2 AND m.account_id = $3
+			  AND m.state = 'active' AND a.state = 'active'
+		)`,
+		actor.MembershipID, actor.SpaceID, actor.AccountID,
+	).Scan(&active)
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	if !active {
+		return nil, ErrNotActiveMember
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT m.id::text, a.display_name,
+		       CASE WHEN sp.owner_membership_id = m.id THEN 'owner' ELSE 'member' END
+		FROM memberships m
+		JOIN accounts a ON a.id = m.account_id
+		JOIN spaces sp ON sp.id = m.space_id
+		WHERE m.space_id = $1 AND m.state = 'active'
+		ORDER BY m.slot`,
+		actor.SpaceID,
+	)
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	defer rows.Close()
+
+	members := make([]Member, 0, 2)
+	for rows.Next() {
+		var member Member
+		if err := rows.Scan(&member.MembershipID, &member.DisplayName, &member.Role); err != nil {
+			return nil, unavailable(err)
+		}
+		members = append(members, member)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, unavailable(err)
+	}
+	return members, nil
+}
+
 type endRequest struct {
 	spaceID      string
 	membershipID string

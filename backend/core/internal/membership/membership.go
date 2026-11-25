@@ -15,9 +15,10 @@ const (
 	// RetentionPeriod — срок хранения личных данных аккаунта: 720 часов.
 	RetentionPeriod = 720 * time.Hour
 
-	spaceStateActive = "active"
-	membershipActive = "active"
-	accountActive    = "active"
+	spaceStateActive          = "active"
+	spaceStatePendingDeletion = "pending_deletion"
+	membershipActive          = "active"
+	accountActive             = "active"
 )
 
 var (
@@ -58,6 +59,14 @@ type Result struct {
 	EndedAt      time.Time
 	PurgeDueAt   time.Time
 	AlreadyEnded bool
+}
+
+// Member — действующее членство в пространстве без личных данных аккаунта.
+// Логин, account_id и служебные поля наружу не выдаются.
+type Member struct {
+	MembershipID string
+	DisplayName  string
+	Role         string
 }
 
 // EndTimes возвращает единое время события и срок очистки: ended_at и ровно

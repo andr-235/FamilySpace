@@ -3,7 +3,7 @@ import { loadEnv } from 'vite'
 import { defineConfig } from 'vitest/config'
 import { VitePWA } from 'vite-plugin-pwa'
 import { resolveDevProxy } from './devProxy'
-import { pwaOptions } from './pwa.config'
+import { createPwaOptions } from './pwa.config'
 import { resolvePublicApiPrefixes } from './src/api/publicPrefix'
 
 export default defineConfig(({ mode }) => {
@@ -14,7 +14,7 @@ export default defineConfig(({ mode }) => {
 
   // Некорректный публичный префикс останавливает сборку: внешний адрес или
   // служебные символы не должны попасть в артефакты. Значение не выводится.
-  resolvePublicApiPrefixes({
+  const apiPrefixes = resolvePublicApiPrefixes({
     core: env.VITE_CORE_API_PREFIX,
     chat: env.VITE_CHAT_API_PREFIX,
   })
@@ -32,7 +32,15 @@ export default defineConfig(({ mode }) => {
       : undefined
 
   return {
-    plugins: [react(), VitePWA(pwaOptions)],
+    plugins: [
+      react(),
+      VitePWA(
+        createPwaOptions({
+          core: apiPrefixes.coreApiPrefix,
+          chat: apiPrefixes.chatApiPrefix,
+        }),
+      ),
+    ],
     server: {
       proxy,
       watch,

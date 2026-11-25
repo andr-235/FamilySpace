@@ -498,6 +498,50 @@ func (s *Service) Confirm(ctx context.Context, actor Actor, secret string) (Tran
 
 // Cancel отменяет передачу владельцем или отклоняет её целевым участником.
 // Роли не меняются. Просроченная pending-передача переводится в expired.
+// Current возвращает действующую передачу для любой из двух сторон. Ответ не
+// содержит идентификаторов аккаунтов и членств. Просроченная передача не
+// выдаётся как действующая; чтение ничего не создаёт и не продлевает.
+func (s *Service) Current(ctx context.Context, actor Actor) (*Current, error) {
+	now := s.Now()
+
+	var participant bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM memberships m
+			JOIN accounts a ON a.id = m.account_id
+			JOIN spaces sp ON sp.id = m.space_id
+			WHERE m.id = $1 AND m.space_id = $2 AND m.account_id = $3
+			  AND m.state = 'active' AND a.state = 'active'
+			  AND sp.state IN ('active', 'pending_deletion')
+		)`,
+		actor.MembershipID, actor.SpaceID, actor.AccountID,
+	).Scan(&participant)
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	if !participant {
+		return nil, ErrNotParticipant
+	}
+
+	var current Current
+	err = s.pool.QueryRow(ctx, `
+		SELECT state, initiated_at, expires_at
+		FROM ownership_transfers
+		WHERE space_id = $1 AND state = 'pending' AND expires_at > $2
+		ORDER BY initiated_at DESC
+		LIMIT 1`,
+		actor.SpaceID, now,
+	).Scan(&current.Status, &current.RequestedAt, &current.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	return &current, nil
+}
+
 func (s *Service) Cancel(ctx context.Context, actor Actor) (CancelOutcome, error) {
 	now := s.Now()
 

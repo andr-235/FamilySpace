@@ -7,6 +7,7 @@ package session
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -37,6 +38,13 @@ const (
 
 	// TokenBytes — размер случайного токена: 256 бит.
 	TokenBytes = 32
+
+	// CSRFSchemeDerived — CSRF выводится из сессионного секрета (ADR 0014).
+	// CSRFSchemeLegacy — случайный CSRF, выданный до появления вывода.
+	CSRFSchemeDerived = "derived"
+	CSRFSchemeLegacy  = "legacy"
+	// CSRFContext — доменное разделение производного CSRF.
+	CSRFContext = "familyspace:session-csrf:v1"
 
 	// ScopeFull — полный доступ, ScopeExportOnly — только экспорт и выход.
 	ScopeFull       = "full"
@@ -78,6 +86,7 @@ type Principal struct {
 	// Scope — действительный scope с учётом состояния аккаунта и членства.
 	Scope         string
 	CSRFTokenHash []byte
+	CSRFScheme    string
 
 	CreatedAt         time.Time
 	LastSeenAt        time.Time
@@ -149,7 +158,7 @@ func (s *Service) issue(ctx context.Context, db rowQuerier, accountID, scope str
 	if err != nil {
 		return Tokens{}, err
 	}
-	csrfToken, err := randomToken()
+	csrfToken, err := DeriveCSRF(token)
 	if err != nil {
 		return Tokens{}, err
 	}
@@ -159,11 +168,11 @@ func (s *Service) issue(ctx context.Context, db rowQuerier, accountID, scope str
 
 	var id string
 	err = db.QueryRow(ctx, `
-		INSERT INTO sessions (account_id, token_hash, csrf_token_hash, scope,
+		INSERT INTO sessions (account_id, token_hash, csrf_token_hash, csrf_scheme, scope,
 		                      created_at, last_seen_at, absolute_expires_at)
-		VALUES ($1, $2, $3, $4, $5, $5, $6)
+		VALUES ($1, $2, $3, $4, $5, $6, $6, $7)
 		RETURNING id`,
-		accountID, hashToken(token), hashToken(csrfToken), scope, now, absolute,
+		accountID, hashToken(token), hashToken(csrfToken), CSRFSchemeDerived, scope, now, absolute,
 	).Scan(&id)
 	if err != nil {
 		return Tokens{}, unavailable(err)
@@ -194,7 +203,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (Principal, er
 		membershipJoined time.Time
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT s.id, s.account_id, s.scope, s.csrf_token_hash,
+		SELECT s.id, s.account_id, s.scope, s.csrf_token_hash, s.csrf_scheme,
 		       s.created_at, s.last_seen_at, s.absolute_expires_at,
 		       s.revoked_at IS NOT NULL,
 		       a.login, a.display_name, a.state, a.created_at,
@@ -211,7 +220,8 @@ func (s *Service) Authenticate(ctx context.Context, token string) (Principal, er
 		WHERE s.token_hash = $1`,
 		hashToken(token),
 	).Scan(
-		&principal.SessionID, &principal.AccountID, &principal.SessionScope, &principal.CSRFTokenHash,
+		&principal.SessionID, &principal.AccountID, &principal.SessionScope,
+		&principal.CSRFTokenHash, &principal.CSRFScheme,
 		&principal.CreatedAt, &principal.LastSeenAt, &principal.AbsoluteExpiresAt,
 		&revoked,
 		&principal.Login, &principal.DisplayName, &principal.AccountState, &principal.AccountCreatedAt,
@@ -274,6 +284,71 @@ func VerifyCSRF(principal Principal, token string) bool {
 	}
 	actual := sha256.Sum256([]byte(token))
 	return subtle.ConstantTimeCompare(actual[:], principal.CSRFTokenHash) == 1
+}
+
+// DeriveCSRF выводит CSRF из сессионного секрета по ADR 0014. Cookie хранит
+// base64url-представление 32 случайных байт; HMAC с доменным разделением даёт
+// стабильное значение во всех вкладках и после перезапуска.
+func DeriveCSRF(sessionToken string) (string, error) {
+	key, err := base64.RawURLEncoding.DecodeString(sessionToken)
+	if err != nil || len(key) != TokenBytes {
+		return "", ErrInvalid
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(CSRFContext))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+
+// RecoverCSRF возвращает производный CSRF для уже проверенной сессии. Сессия
+// со случайным CSRF переводится в схему derived атомарно и идемпотентно; при
+// конкурентном переходе обе вкладки получают одно и то же значение. Отзыв не
+// снимается: отозванная сессия остаётся недействительной.
+func (s *Service) RecoverCSRF(ctx context.Context, principal Principal, sessionToken string) (string, error) {
+	token, err := DeriveCSRF(sessionToken)
+	if err != nil {
+		return "", ErrInvalid
+	}
+	if principal.CSRFScheme == CSRFSchemeDerived {
+		return token, nil
+	}
+	if principal.CSRFScheme != CSRFSchemeLegacy {
+		return "", ErrInvalid
+	}
+
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE sessions
+		SET csrf_token_hash = $2, csrf_scheme = $3
+		WHERE id = $1 AND csrf_scheme = $4 AND revoked_at IS NULL`,
+		principal.SessionID, hashToken(token), CSRFSchemeDerived, CSRFSchemeLegacy)
+	if err != nil {
+		return "", unavailable(err)
+	}
+	if tag.RowsAffected() > 0 {
+		return token, nil
+	}
+
+	// Строку уже перевели или отозвали. Повторное чтение различает эти
+	// состояния без гонки: отозванная сессия не возвращается в работу.
+	var (
+		scheme  string
+		revoked bool
+	)
+	err = s.pool.QueryRow(ctx, `
+		SELECT csrf_scheme, revoked_at IS NOT NULL
+		FROM sessions
+		WHERE id = $1`,
+		principal.SessionID,
+	).Scan(&scheme, &revoked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrInvalid
+	}
+	if err != nil {
+		return "", unavailable(err)
+	}
+	if revoked || scheme != CSRFSchemeDerived {
+		return "", ErrInvalid
+	}
+	return token, nil
 }
 
 // Revoke отзывает одну сессию. Повторный отзыв не является ошибкой.

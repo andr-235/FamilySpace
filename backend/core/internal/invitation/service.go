@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/andr-235/familyspace/core/internal/password"
+	"github.com/andr-235/familyspace/core/internal/recovery"
 )
 
 const (
@@ -187,6 +188,13 @@ func (s *Service) Activate(ctx context.Context, input Activation) (Activated, er
 		return Activated{}, err
 	}
 
+	// Набор резервных кодов создаётся до транзакции: ошибка источника
+	// случайности не оставляет ни аккаунта, ни членства.
+	codes, err := recovery.GenerateSet()
+	if err != nil {
+		return Activated{}, err
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Activated{}, unavailable(err)
@@ -285,6 +293,12 @@ func (s *Service) Activate(ctx context.Context, input Activation) (Activated, er
 		return Activated{}, classifyMembershipError(err)
 	}
 
+	// 6. Набор резервных кодов записывается в ту же транзакцию: отказ любого
+	// INSERT откатывает аккаунт, членство и погашение приглашения.
+	if err := recovery.InsertCodes(ctx, tx, accountID, codes); err != nil {
+		return Activated{}, err
+	}
+
 	tag, err := tx.Exec(ctx, `
 		UPDATE invitations
 		SET state = $2, used_at = $3
@@ -303,14 +317,63 @@ func (s *Service) Activate(ctx context.Context, input Activation) (Activated, er
 	}
 
 	return Activated{
-		AccountID:    accountID,
-		MembershipID: membershipID,
-		SpaceID:      spaceID,
-		Login:        input.Login,
-		DisplayName:  input.DisplayName,
-		AuthorAlias:  alias,
-		JoinedAt:     now,
+		AccountID:     accountID,
+		MembershipID:  membershipID,
+		SpaceID:       spaceID,
+		Login:         input.Login,
+		DisplayName:   input.DisplayName,
+		AuthorAlias:   alias,
+		JoinedAt:      now,
+		RecoveryCodes: codes,
 	}, nil
+}
+
+// Current возвращает действующее приглашение пространства без создания,
+// продления или изменения строки. Просроченное приглашение не считается
+// действующим даже до ленивой смены состояния. Роль проверяется по
+// spaces.owner_membership_id и активному членству.
+func (s *Service) Current(ctx context.Context, actor Actor) (*Current, error) {
+	now := s.Now()
+
+	var spaceState string
+	err := s.pool.QueryRow(ctx, `
+		SELECT sp.state
+		FROM spaces sp
+		JOIN memberships m
+		  ON m.space_id = sp.id
+		 AND m.id = $1
+		 AND m.account_id = $2
+		 AND m.state = 'active'
+		JOIN accounts a ON a.id = m.account_id AND a.state = 'active'
+		WHERE sp.id = $3 AND sp.owner_membership_id = m.id`,
+		actor.MembershipID, actor.AccountID, actor.SpaceID,
+	).Scan(&spaceState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotOwner
+	}
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	if spaceState != spaceStateActive {
+		return nil, ErrSpaceNotActive
+	}
+
+	var current Current
+	err = s.pool.QueryRow(ctx, `
+		SELECT state, created_at, expires_at
+		FROM invitations
+		WHERE space_id = $1 AND state = 'active' AND expires_at > $2
+		ORDER BY created_at DESC
+		LIMIT 1`,
+		actor.SpaceID, now,
+	).Scan(&current.Status, &current.CreatedAt, &current.ExpiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	return &current, nil
 }
 
 // lookupInvitation находит действующее приглашение по хешу токена до
