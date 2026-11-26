@@ -3,7 +3,33 @@
 # Внешние префиксы /api и /chat удаляются здесь, поэтому сервисы обслуживают
 # /v1/* и не знают о внешнем контракте. Неизвестный путь под /api или /chat
 # получает JSON 404 от gateway и никогда не попадает в SPA-fallback.
+#
+# Журналы не должны раскрывать одноразовый токен экспорта. Токен передаётся
+# сегментом пути `/api/v1/export/{token}`, а Caddy пишет `request.uri` и в
+# access-лог, и в журнал ошибок проксирования, когда Core API недоступен.
+# Фильтр заменяет значение сегмента и чувствительные query-параметры на
+# безопасное представление `{token}`; сам запрос к Core API не меняется.
+# Глобальный блок настраивает журнал ошибок (`http.log.error`), блок в сайте —
+# access-лог; без глобального фильтра ошибки проксирования остаются сырыми.
+{
+	log {
+		format filter {
+			wrap json
+			request>uri regexp "(?i)(/api/v1/export/)[^?#]+|([?&](?:token|csrf_token|password|secret)=)[^&#]*" "${1}${2}{token}"
+			request>headers>X-Csrf-Token delete
+		}
+	}
+}
+
 :80 {
+	log {
+		format filter {
+			wrap json
+			request>uri regexp "(?i)(/api/v1/export/)[^?#]+|([?&](?:token|csrf_token|password|secret)=)[^&#]*" "${1}${2}{token}"
+			request>headers>X-Csrf-Token delete
+		}
+	}
+
 	encode gzip
 
 	# Внутренние маршруты сервисов не публикуются. Проверка идёт по

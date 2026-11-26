@@ -200,6 +200,34 @@ describe('управление составом пространства', () =>
 
     expect(await screen.findByRole('heading', { name: 'Состав пространства' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: /Исключить участника/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Создать приглашение' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Передать владение' })).toBeNull()
+  })
+
+  it('не предлагает создать приглашение, когда второе место занято', async () => {
+    spaceStub()
+
+    render(<SpaceScreen me={ownerMe()} deletion={deletionHandle()} />)
+
+    expect(
+      await screen.findByText(/Второе место занято действующим участником/),
+    ).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Создать приглашение' })).toBeNull()
+  })
+
+  it('не предлагает передачу владения без второго участника', async () => {
+    spaceStub((url) => {
+      if (url.endsWith('/members')) return jsonResponse(membersPayload(false))
+      return undefined
+    })
+
+    render(<SpaceScreen me={ownerMe()} deletion={deletionHandle()} />)
+
+    expect(
+      await screen.findByText(/Передача владения доступна после подключения второго участника/),
+    ).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Передать владение' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Создать приглашение' })).toBeTruthy()
   })
 
   it('после успешного исключения показывает сообщение и освободившееся место', async () => {

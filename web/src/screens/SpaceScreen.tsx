@@ -34,6 +34,9 @@ interface SpaceScreenProps {
 
 type Note = { tone: 'success' | 'error' | 'warning'; text: string } | null
 
+/** Состояние состава пространства, общее для карточек экрана. */
+type MembersHandle = ReturnType<typeof useMembers>
+
 /** Управление пространством владельцем. Личных действий здесь нет. */
 export default function SpaceScreen({ me, deletion }: SpaceScreenProps) {
   const [notice, setNotice] = useState<string | null>(() => peekMemberRemovalNotice())
@@ -44,6 +47,9 @@ export default function SpaceScreen({ me, deletion }: SpaceScreenProps) {
   const pending =
     me.space?.state === 'pending_deletion' ||
     (deletion.state.status === 'ready' && deletion.state.value.state === 'pending_deletion')
+  // Одна загрузка состава пространства на экран: от неё зависит доступность
+  // исключения, приглашения и передачи владения.
+  const members = useMembers(!pending)
   // Одна загрузка передачи владения на экран: карточка состава не должна
   // показывать действие исключения, пока передача уже действует.
   const transfer = useOwnershipTransfer(!pending)
@@ -76,9 +82,9 @@ export default function SpaceScreen({ me, deletion }: SpaceScreenProps) {
         <>
           {notice !== null && <Alert tone="success">{notice}</Alert>}
           <div className="stack">
-            <MembersCard me={me} deletion={deletion} transfer={transfer} />
-            <InvitationCard />
-            <TransferCard transfer={transfer} />
+            <MembersCard me={me} deletion={deletion} transfer={transfer} members={members} />
+            <InvitationCard members={members} />
+            <TransferCard transfer={transfer} members={members} />
             <DeletionLinkCard />
           </div>
         </>
@@ -91,12 +97,13 @@ function MembersCard({
   me,
   deletion,
   transfer,
+  members,
 }: {
   me: Me
   deletion: DeletionStateHandle
   transfer: TransferStateHandle
+  members: MembersHandle
 }) {
-  const members = useMembers(true)
   const membership = me.membership
 
   const pendingDeletion =
@@ -261,7 +268,7 @@ function PendingDeletion({
   )
 }
 
-function InvitationCard() {
+function InvitationCard({ members }: { members: MembersHandle }) {
   const invitationState = useInvitationState(true)
   const [created, setCreated] = useState<InvitationCreated | null>(null)
   const [note, setNote] = useState<Note>(null)
@@ -273,6 +280,14 @@ function InvitationCard() {
 
   const active =
     invitationState.state.status === 'ready' ? invitationState.state.value : null
+
+  // Приглашение предлагается только когда сервер подтвердил свободное второе
+  // место. Пока состав неизвестен или загрузка не завершена, действие скрыто:
+  // интерфейс не должен предлагать заведомо недоступную операцию.
+  const membersState = members.state
+  const membersReady = membersState.status === 'ready'
+  const spaceFull = membersState.status === 'ready' && membersState.value.length >= 2
+  const canCreate = membersReady && !spaceFull
 
   async function handleCreate() {
     if (busy) return
@@ -388,18 +403,35 @@ function InvitationCard() {
         {busy ? 'Работа с приглашением…' : ''}
       </p>
 
-      {active === null && invitationState.state.status === 'ready' && (
+      {active === null && invitationState.state.status === 'ready' && spaceFull && (
+        <p className="empty">
+          Второе место занято действующим участником. Приглашение станет доступно
+          после освобождения места.
+        </p>
+      )}
+
+      {active === null && invitationState.state.status === 'ready' && canCreate && (
         <div className="actions">
           <Button onClick={handleCreate} disabled={busy}>
             Создать приглашение
           </Button>
         </div>
       )}
+
+      {active === null && invitationState.state.status === 'ready' && !membersReady && (
+        <p className="card__aside">Состав пространства проверяется…</p>
+      )}
     </Card>
   )
 }
 
-function TransferCard({ transfer }: { transfer: TransferStateHandle }) {
+function TransferCard({
+  transfer,
+  members,
+}: {
+  transfer: TransferStateHandle
+  members: MembersHandle
+}) {
   const [password, setPassword] = useState('')
   const [created, setCreated] = useState<TransferInitiated | null>(null)
   const [note, setNote] = useState<Note>(null)
@@ -407,6 +439,11 @@ function TransferCard({ transfer }: { transfer: TransferStateHandle }) {
 
   const active =
     transfer.state.status === 'ready' ? transfer.state.value : created
+  // Передача доступна только при подтверждённом втором участнике. Пока состав
+  // неизвестен, форма не показывается: сервер всё равно откажет.
+  const membersState = members.state
+  const membersReady = membersState.status === 'ready'
+  const hasSecondMember = membersState.status === 'ready' && membersState.value.length >= 2
 
   async function handleInitiate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -495,7 +532,8 @@ function TransferCard({ transfer }: { transfer: TransferStateHandle }) {
           </div>
         </div>
       ) : (
-        transfer.state.status === 'ready' && (
+        transfer.state.status === 'ready' &&
+        (hasSecondMember ? (
           <form className="form" onSubmit={handleInitiate} noValidate>
             <Field
               label="Текущий пароль"
@@ -515,7 +553,13 @@ function TransferCard({ transfer }: { transfer: TransferStateHandle }) {
               </Button>
             </div>
           </form>
-        )
+        ) : (
+          <p className="card__aside">
+            {membersReady
+              ? 'Передача владения доступна после подключения второго участника.'
+              : 'Состав пространства проверяется…'}
+          </p>
+        ))
       )}
 
       {note !== null && <Alert tone={note.tone}>{note.text}</Alert>}
