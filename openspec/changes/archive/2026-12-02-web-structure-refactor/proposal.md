@@ -33,5 +33,5 @@
 
 ## Статус
 
-Реализовано 2026-12-02 по прямому указанию владельца в той же сессии, где составлен план. Проверки: `pnpm typecheck`, `pnpm lint` — exit 0; `pnpm test` — 17 файлов, 164 теста PASS; `openspec validate --all --strict` — PASS. Change не архивирован, `git commit` не выполнялся.
+Реализовано 2026-12-02 по прямому указанию владельца, опубликовано коммитом `50ce12a91055334813155bc14f6aa0220bacd45c` (`refactor(web): align client structure with component rules`). Повторные проверки в отдельной сессии: `pnpm typecheck`, `pnpm lint`, `pnpm build`, `verify:dist` и `verify:secrets` — PASS; `pnpm test` — 17 файлов, 164 теста PASS; HTTP E2E 96/96, браузерный прогон 36/36, дополнительная браузерная матрица 27/27; `openspec validate --all --strict` — 9 passed, 0 failed. Владелец принял все 14 задач 2026-12-02 и разрешил архивацию; change архивируется штатным CLI 2026-12-02. Спецификации не изменяются (`skip_specs: true`).
 
