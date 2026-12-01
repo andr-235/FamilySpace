@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { fetchMembers } from '../api/space'
 import type { Member } from '../api/space.types'
-import type { AsyncState } from './useSession'
+import type { AsyncState } from './asyncState'
 
 interface StoredState {
   revision: number
@@ -45,3 +45,6 @@ export function useMembers(enabled = true): {
     refresh,
   }
 }
+
+/** Состояние состава пространства, общее для экрана и карточек. */
+export type MembersHandle = ReturnType<typeof useMembers>

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { fetchCurrentInvitation } from '../api/space'
 import type { InvitationState } from '../api/space.types'
-import type { AsyncState } from './useSession'
+import type { AsyncState } from './asyncState'
 
 interface StoredState {
   revision: number

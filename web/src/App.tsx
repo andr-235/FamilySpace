@@ -1,34 +1,22 @@
 import { useEffect, useState } from 'react'
-import { logout, retrySessionCSRF } from './api/auth'
+import { logout } from './api/auth'
 import { describeError } from './api/http'
-import { retrySession, useOnlineStatus, useSession } from './hooks/useSession'
-import type { AsyncState } from './hooks/useSession'
-import { useDeletionState } from './hooks/useDeletionState'
-import type { DeletionStateHandle } from './hooks/useDeletionState'
-import { useSetupAvailability } from './hooks/useSetupAvailability'
 import Alert from './components/Alert'
 import Button from './components/Button'
+import CSRFRecoveryBanner from './components/CSRFRecoveryBanner'
 import IdentityBar from './components/IdentityBar'
 import LoadingStatus from './components/LoadingStatus'
 import ModeBanner from './components/ModeBanner'
-import SystemStatus from './components/SystemStatus'
-import { formatDateTime } from './format'
+import PendingDeletionBanner from './components/PendingDeletionBanner'
+import { useDeletionState } from './hooks/useDeletionState'
+import { useOnlineStatus } from './hooks/useOnlineStatus'
+import { retrySession, useSession } from './hooks/useSession'
+import { useSetupAvailability } from './hooks/useSetupAvailability'
 import { isInviteResultPending } from './inviteFlow'
-import { currentPathname, navigate, parseMemberRemovalId, parseRoute, usePathname } from './router'
-import type { DeletionRecord } from './api/space.types'
+import { navigate, parseRoute, usePathname } from './router'
+import ScreenOutlet from './screens/ScreenOutlet'
+import SystemStatus from './screens/SystemStatus'
 import { isSetupResultPending } from './setupFlow'
-import AccountScreen from './screens/AccountScreen'
-import DeleteSpaceScreen from './screens/DeleteSpaceScreen'
-import ExportScreen from './screens/ExportScreen'
-import InviteScreen from './screens/InviteScreen'
-import LoginScreen from './screens/LoginScreen'
-import NotFoundScreen from './screens/NotFoundScreen'
-import OverviewScreen from './screens/OverviewScreen'
-import RecoverScreen from './screens/RecoverScreen'
-import RemoveMemberScreen from './screens/RemoveMemberScreen'
-import SetupScreen from './screens/SetupScreen'
-import SpaceScreen from './screens/SpaceScreen'
-import TransferScreen from './screens/TransferScreen'
 
 /**
  * Маршрутизация и границы доступа. Экран получает только подтверждённые
@@ -205,115 +193,7 @@ export default function App() {
       {authenticated && session.csrfError !== null && (
         <CSRFRecoveryBanner message={session.csrfError} />
       )}
-      {renderScreen(route, session, deletion)}
+      <ScreenOutlet route={route} session={session} deletion={deletion} />
     </>
   )
-}
-
-function CSRFRecoveryBanner({ message }: { message: string }) {
-  const [retrying, setRetrying] = useState(false)
-
-  async function handleRetry() {
-    if (retrying) return
-    setRetrying(true)
-    try {
-      await retrySessionCSRF()
-    } finally {
-      setRetrying(false)
-    }
-  }
-
-  return (
-    <ModeBanner tone="readonly">
-      {message}{' '}
-      <button
-        type="button"
-        className="mode-banner__action"
-        onClick={handleRetry}
-        disabled={retrying}
-      >
-        {retrying ? 'Проверка…' : 'Повторить проверку'}
-      </button>
-    </ModeBanner>
-  )
-}
-
-function PendingDeletionBanner({ state }: { state: AsyncState<DeletionRecord> }) {
-  let text = 'Только чтение. Дата очистки загружается.'
-  if (state.status === 'ready') {
-    text =
-      state.value.purgeEffectiveAt === null
-        ? 'Только чтение. Дата очистки ещё не назначена.'
-        : `Только чтение. Очистка ${formatDateTime(state.value.purgeEffectiveAt)}.`
-  } else if (state.status === 'error') {
-    text = 'Только чтение. Дату очистки получить не удалось.'
-  }
-
-  return <ModeBanner tone="readonly">{text}</ModeBanner>
-}
-
-function renderScreen(
-  route: ReturnType<typeof parseRoute>,
-  session: ReturnType<typeof useSession>,
-  deletion: DeletionStateHandle,
-) {
-  if (route === 'setup' && session.status === 'authenticated' && isSetupResultPending()) {
-    return <SetupScreen />
-  }
-
-  if (route === 'invite' && session.status === 'authenticated' && isInviteResultPending()) {
-    return <InviteScreen />
-  }
-
-  if (session.status === 'anonymous') {
-    switch (route) {
-      case 'setup':
-        return <SetupScreen />
-      case 'login':
-        return <LoginScreen />
-      case 'recover':
-        return <RecoverScreen />
-      case 'invite':
-        return <InviteScreen />
-      case 'not-found':
-        return <NotFoundScreen />
-      default:
-        return <LoadingStatus active />
-    }
-  }
-
-  if (session.status !== 'authenticated') {
-    return <LoadingStatus active />
-  }
-
-  const me = session.me
-
-  if (me.scope === 'export_only') {
-    return route === 'not-found' ? <NotFoundScreen /> : <ExportScreen me={me} />
-  }
-
-  switch (route) {
-    case 'overview':
-      return <OverviewScreen me={me} />
-    case 'account':
-      return <AccountScreen me={me} />
-    case 'space':
-      return <SpaceScreen me={me} deletion={deletion} />
-    case 'member-remove':
-      return (
-        <RemoveMemberScreen
-          me={me}
-          membershipId={parseMemberRemovalId(currentPathname()) ?? ''}
-          deletion={deletion}
-        />
-      )
-    case 'transfer':
-      return <TransferScreen me={me} />
-    case 'space-delete':
-      return <DeleteSpaceScreen deletion={deletion} />
-    case 'not-found':
-      return <NotFoundScreen />
-    default:
-      return <NotFoundScreen />
-  }
 }

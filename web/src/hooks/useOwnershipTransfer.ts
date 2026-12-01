@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { fetchOwnershipTransfer } from '../api/space'
 import type { TransferState } from '../api/space.types'
-import type { AsyncState } from './useSession'
+import type { AsyncState } from './asyncState'
 
 interface StoredState {
   revision: number

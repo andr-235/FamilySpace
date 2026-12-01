@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { fetchSetupAvailability, type SetupAvailability } from '../api/setup'
-import type { AsyncState } from './useSession'
+import type { AsyncState } from './asyncState'
 
 /**
  * Проверка мастера первоначальной настройки. 404 означает завершённую

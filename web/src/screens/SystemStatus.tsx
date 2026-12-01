@@ -1,6 +1,6 @@
 import { CHAT_STATUS_URL, CORE_STATUS_URL } from '../api/status'
+import ServiceStatusPanel from '../components/ServiceStatusPanel'
 import { useServiceStatus } from '../hooks/useServiceStatus'
-import ServiceStatusPanel from './ServiceStatusPanel'
 
 /** Экран состояния: собирает заголовок и две независимые области сервисов. */
 export default function SystemStatus() {
