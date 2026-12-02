@@ -1,7 +1,7 @@
 # ADR 0016: Порядок блокировок Family Feed
 
 - **Дата:** 2026-12-02
-- **Статус:** предложено; ожидает утверждения вместе с design change `family-feed`
+- **Статус:** принято 2026-12-02 вместе с design change `family-feed`
 - **Связанные документы:** `openspec/changes/family-feed/design.md` §8, `backend/core/internal/membership/service.go`, `ownership/service.go`, `spacedeletion/service.go`, `auth/auth.go`, `accountpurge/purge.go`
 
 ## Контекст

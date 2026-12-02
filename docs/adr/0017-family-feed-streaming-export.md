@@ -1,7 +1,7 @@
 # ADR 0017: Полный потоковый экспорт и отзыв полномочий
 
 - **Дата:** 2026-12-02
-- **Статус:** предложено; ожидает утверждения вместе с design change `family-feed`
+- **Статус:** принято 2026-12-02 вместе с design change `family-feed`
 - **Связанные документы:** `openspec/changes/family-feed/design.md` §10, ADR 0012, `backend/core/internal/export/`
 
 ## Контекст
