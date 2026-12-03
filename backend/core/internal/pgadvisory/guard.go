@@ -106,15 +106,23 @@ const (
 
 // CloseReport фиксирует результат локального закрытия исключённого
 // соединения. Ошибка Close сохраняется, но не приводит к повторному Close и
-// не возвращает соединение в пул.
+// не возвращает соединение в пул. Reason содержит безопасную категорию
+// advisory_connection_close_failed при ошибке Close; при успешном закрытии он
+// пуст. Отчёт доступен на всех путях исключения независимо от основной
+// причины прохода, поэтому категория не теряется при одновременной ошибке
+// unlock.
 type CloseReport struct {
-	Err error
+	Err    error
+	Reason Reason
 }
 
 // ReleaseReport — результат освобождения учтённых ключей. OK означает, что
 // все ключи подтверждённо освобождены и соединение возвращено в пул.
 // UnlockError и CloseError сохраняются раздельно; HasFailedKey отличает
-// отсутствие проблемного ключа от валидного ключа 0.
+// отсутствие проблемного ключа от валидного ключа 0. Reason — основная
+// причина неуспеха; CloseReason — отдельная безопасная категория отказа
+// Close, чтобы одновременная ошибка unlock и Close сохраняла обе причины без
+// выбора глобального приоритета.
 type ReleaseReport struct {
 	OK           bool
 	FailedKey    int64
@@ -124,6 +132,7 @@ type ReleaseReport struct {
 	CloseError   error
 	Excluded     bool
 	Reason       Reason
+	CloseReason  Reason
 }
 
 // Err возвращает типизированную причину неуспеха, сохраняя обе ошибки
@@ -329,7 +338,7 @@ func captureAcquired(
 				result.Outcome = AcquireFailed
 				result.Err = report.Err()
 				result.Reason = report.Reason
-				result.CloseReports = append(result.CloseReports, CloseReport{Err: report.CloseError})
+				result.CloseReports = append(result.CloseReports, CloseReport{Err: report.CloseError, Reason: report.CloseReason})
 				return result
 			}
 			result.Outcome = AcquireBusy
@@ -368,7 +377,9 @@ func releaseKeys(conn dedicatedConn, acquired []int64, budget cleanupBudget, now
 			report.HasFailedKey = true
 			report.UnlockError = err
 			report.Reason = ReasonAdvisoryUnlockFailed
-			report.CloseError = excludeConn(conn, budget, now).Err
+			closeReport := excludeConn(conn, budget, now)
+			report.CloseError = closeReport.Err
+			report.CloseReason = closeReport.Reason
 			report.Excluded = true
 			return report
 		}
@@ -377,7 +388,9 @@ func releaseKeys(conn dedicatedConn, acquired []int64, budget cleanupBudget, now
 			report.HasFailedKey = true
 			report.UnlockFalse = true
 			report.Reason = ReasonAdvisoryUnlockFalse
-			report.CloseError = excludeConn(conn, budget, now).Err
+			closeReport := excludeConn(conn, budget, now)
+			report.CloseError = closeReport.Err
+			report.CloseReason = closeReport.Reason
 			report.Excluded = true
 			return report
 		}
@@ -415,8 +428,9 @@ func (g *guard) release() ReleaseReport {
 	return report
 }
 
-// exclude изымает соединение из пула и закрывает его. Метод внутренний: в
-// задаче 2.5 он станет частью отчётности доменного адаптера.
+// exclude изымает соединение из пула и закрывает его. Метод внутренний:
+// доменный адаптер получает безопасную категорию отказа Close через
+// CloseReport.Reason и ReleaseReport.CloseReason.
 func (g *guard) exclude() CloseReport {
 	if g == nil {
 		return CloseReport{Err: ErrGuardNotInitialized}
@@ -426,7 +440,7 @@ func (g *guard) exclude() CloseReport {
 	defer g.mu.Unlock()
 
 	if g.state == stateReleased || g.state == stateExcluded {
-		return CloseReport{Err: g.report.CloseError}
+		return CloseReport{Err: g.report.CloseError, Reason: g.report.CloseReason}
 	}
 	if g.state != stateOwned || g.conn == nil {
 		g.state = stateExcluded
@@ -436,8 +450,8 @@ func (g *guard) exclude() CloseReport {
 
 	report := excludeConn(g.conn, g.budget, g.now)
 	g.state = stateExcluded
-	g.report = ReleaseReport{Excluded: true, CloseError: report.Err}
-	if report.Err != nil {
+	g.report = ReleaseReport{Excluded: true, CloseError: report.Err, CloseReason: report.Reason}
+	if report.Reason != "" {
 		g.report.Reason = ReasonAdvisoryConnectionCloseFailed
 	}
 	return report
@@ -537,7 +551,12 @@ func excludeConn(conn dedicatedConn, budget cleanupBudget, now func() time.Time)
 	raw := conn.hijack()
 	ctx, cancel := budget.closeContext(now)
 	defer cancel()
-	return CloseReport{Err: raw.Close(ctx)}
+	err := raw.Close(ctx)
+	report := CloseReport{Err: err}
+	if err != nil {
+		report.Reason = ReasonAdvisoryConnectionCloseFailed
+	}
+	return report
 }
 
 func validateKeys(keys []int64) error {
