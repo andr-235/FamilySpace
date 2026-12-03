@@ -9,9 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/andr-235/familyspace/core/internal/export"
 	"github.com/andr-235/familyspace/core/internal/storage"
 )
 
@@ -51,71 +49,195 @@ func (s *Service) Run(ctx context.Context, logger *slog.Logger) {
 	}
 }
 
-// ProcessDue выполняет один проход: переводит истёкшие pending_deletion в
-// purging и продолжает незавершённую очистку. Проходы разных экземпляров
-// сериализуются advisory lock; без блокировки проход пропускается.
-//
-// Сбой одного пространства не прерывает остальные: ошибки собираются, но
-// очистка следующего пространства выполняется.
+// ProcessDue выполняет один проход и сохраняет прежний публичный контракт:
+// число полностью очищенных пространств и первую ошибку. Типизированный
+// результат доступен через ProcessPass.
 func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (int, error) {
-	if s.pool == nil || s.objects == nil {
-		return 0, ErrUnavailable
+	return compatibleProcessDue(s.processPass(ctx, TriggerTick, 0, logger))
+}
+
+// ProcessPass выполняет один проход и возвращает типизированный результат.
+// Trigger и Attempt фиксируются в результате; событийный планировщик,
+// повторы и Wake появятся в разделах 3–4.
+func (s *Service) ProcessPass(ctx context.Context) PassResult {
+	return s.processPass(ctx, TriggerTick, 0, nil)
+}
+
+// processPass — единственная реализация прохода. Оба публичных пути вызывают
+// её и различаются только обёрткой результата; logger сохраняет существующее
+// совместимое логирование и не является новым диагностическим контрактом.
+func (s *Service) processPass(ctx context.Context, trigger Trigger, attempt int,
+	logger *slog.Logger,
+) (res PassResult) {
+	started := time.Now()
+	facts := passFacts{trigger: trigger, attempt: attempt}
+
+	var (
+		release func() LockReport
+	)
+	defer func() {
+		if release != nil {
+			facts.mergeCleanup(release())
+		}
+		facts.parentErr = ctx.Err()
+		facts.duration = time.Since(started)
+		res = facts.result()
+	}()
+
+	if !s.passReady() {
+		facts.recordError(ErrUnavailable)
+		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.options.PassTimeout)
+
+	passCtx, cancel := context.WithTimeout(ctx, s.options.PassTimeout)
 	defer cancel()
+	defer func() {
+		facts.passErr = passCtx.Err()
+	}()
 
-	release, acquired, err := s.lockPass(ctx)
+	lock := s.lockPass(passCtx)
+	if lock.err != nil {
+		facts.recordError(lock.err)
+		if lock.hasReport {
+			facts.mergeCleanup(lock.report)
+		}
+		return
+	}
+	if !lock.acquired {
+		facts.skip = lock.outcome
+		if lock.hasReport {
+			facts.mergeCleanup(lock.report)
+		}
+		return
+	}
+	release = lock.release
+
+	dueIDs, err := s.pendingSpaceIDs(passCtx)
 	if err != nil {
-		return 0, err
+		facts.recordError(err)
+		return
 	}
-	if !acquired {
-		return 0, nil
-	}
-	defer release()
-
-	var firstErr error
-	remember := func(err error) {
-		if err != nil && firstErr == nil {
-			firstErr = err
+	failedSpaces := make(map[string]struct{}, len(dueIDs))
+	recordSpaceError := func(spaceID string, err error) {
+		facts.recordError(err)
+		if _, seen := failedSpaces[spaceID]; !seen {
+			failedSpaces[spaceID] = struct{}{}
+			facts.failed++
 		}
 	}
 
-	dueIDs, err := s.spaceIDs(ctx, `SELECT id::text FROM spaces WHERE state = 'pending_deletion'`)
-	if err != nil {
-		return 0, err
-	}
+	transitioned := make(map[string]struct{}, len(dueIDs))
 	for _, spaceID := range dueIDs {
-		started, err := s.transitionToPurging(ctx, spaceID)
+		began, err := s.transitionSpace(passCtx, spaceID)
 		if err != nil {
 			logWarn(logger, "переход в purging не выполнен", err)
-			remember(err)
+			recordSpaceError(spaceID, err)
 			continue
 		}
-		if started && logger != nil {
-			logger.Info("пространство переведено в purging", "space_id", spaceID)
+		if began {
+			facts.transitioned++
+			transitioned[spaceID] = struct{}{}
+			if logger != nil {
+				logger.Info("пространство переведено в purging", "space_id", spaceID)
+			}
 		}
 	}
 
-	purgingIDs, err := s.spaceIDs(ctx, `SELECT id::text FROM spaces WHERE state = 'purging'`)
+	purgingIDs, err := s.purgingSpaceIDs(passCtx)
 	if err != nil {
-		return 0, err
+		facts.recordError(err)
+		return
 	}
-	purged := 0
+	completed := make(map[string]struct{}, len(purgingIDs))
 	for _, spaceID := range purgingIDs {
-		done, err := s.purgeSpace(ctx, spaceID)
+		done, err := s.purgeSpaceStep(passCtx, spaceID)
 		if err != nil {
 			logWarn(logger, "очистка пространства не завершена", err)
-			remember(err)
+			recordSpaceError(spaceID, err)
 			continue
 		}
+		completed[spaceID] = struct{}{}
 		if done {
-			purged++
+			facts.purged++
 			if logger != nil {
 				logger.Info("пространство очищено", "space_id", spaceID)
 			}
 		}
 	}
-	return purged, firstErr
+
+	facts.workObserved = facts.transitioned > 0 || facts.purged > 0 || len(purgingIDs) > 0
+	for spaceID := range transitioned {
+		if _, done := completed[spaceID]; !done {
+			// Переход подтверждён, но физическая очистка тем же проходом не
+			// завершена и ошибки нет: это не succeeded.
+			facts.incomplete = true
+			break
+		}
+	}
+	return
+}
+
+// compatibleProcessDue отображает типизированный результат в прежнюю
+// сигнатуру ProcessDue.
+func compatibleProcessDue(result PassResult) (int, error) {
+	return result.Purged, result.ResultError()
+}
+
+// passSteps — внутренняя тестовая граница шагов прохода. В production nil,
+// поэтому используются реальные методы Service. Поля позволяют проверить
+// проводку cleanup и классификации через processPass/checkDue без реального
+// PostgreSQL и S3; публичный API не меняется.
+type passSteps struct {
+	pendingIDs func(context.Context) ([]string, error)
+	purgingIDs func(context.Context) ([]string, error)
+	transition func(context.Context, string) (bool, error)
+	purge      func(context.Context, string) (bool, error)
+}
+
+// passReady сообщает, что у сервиса есть всё для прохода: либо реальные
+// PostgreSQL и S3, либо тестовая граница шагов.
+func (s *Service) passReady() bool {
+	if s.passSteps != nil {
+		return true
+	}
+	return s.pool != nil && s.objects != nil
+}
+
+func (s *Service) pendingSpaceIDs(ctx context.Context) ([]string, error) {
+	if s.passSteps != nil && s.passSteps.pendingIDs != nil {
+		return s.passSteps.pendingIDs(ctx)
+	}
+	return s.spaceIDs(ctx, `SELECT id::text FROM spaces WHERE state = 'pending_deletion'`)
+}
+
+func (s *Service) purgingSpaceIDs(ctx context.Context) ([]string, error) {
+	if s.passSteps != nil && s.passSteps.purgingIDs != nil {
+		return s.passSteps.purgingIDs(ctx)
+	}
+	return s.spaceIDs(ctx, `SELECT id::text FROM spaces WHERE state = 'purging'`)
+}
+
+func (s *Service) transitionSpace(ctx context.Context, spaceID string) (bool, error) {
+	if s.passSteps != nil && s.passSteps.transition != nil {
+		return s.passSteps.transition(ctx, spaceID)
+	}
+	return s.transitionToPurging(ctx, spaceID)
+}
+
+func (s *Service) purgeSpaceStep(ctx context.Context, spaceID string) (bool, error) {
+	if s.passSteps != nil && s.passSteps.purge != nil {
+		return s.passSteps.purge(ctx, spaceID)
+	}
+	return s.purgeSpace(ctx, spaceID)
+}
+
+// dueResult — внутренний типизированный результат перехода в purging.
+type dueResult struct {
+	Transitioned  bool
+	Skipped       bool
+	Reason        string
+	CleanupFailed bool
+	CleanupReason string
 }
 
 // CheckDue — проверка срока при запросе: если пространство ещё в
@@ -127,74 +249,65 @@ func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (int, err
 // Advisory-блокировки общие с планировщиком: при занятости проверка
 // пропускается, и переход выполнит очередной проход.
 func (s *Service) CheckDue(ctx context.Context, spaceID string) (bool, error) {
-	if s.pool == nil {
-		return false, ErrUnavailable
+	result, err := s.checkDue(ctx, spaceID)
+	return compatibleCheckDue(result, err)
+}
+
+func (s *Service) checkDue(ctx context.Context, spaceID string) (res dueResult, err error) {
+	if s.pool == nil && s.passSteps == nil {
+		return res, ErrUnavailable
 	}
 	if spaceID == "" {
-		return false, ErrNotOwner
+		return res, ErrNotOwner
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, dueCheckTimeout)
 	defer cancel()
 
-	release, acquired, err := s.lockPass(ctx)
+	lock := s.lockPass(ctx)
+	if lock.err != nil {
+		res.Reason = lockCaptureReason(lock.err)
+		if lock.hasReport {
+			mergeDueCleanup(&res, lock.report)
+		}
+		return res, lock.err
+	}
+	if !lock.acquired {
+		res.Skipped = true
+		res.Reason = skipReason(lock.outcome)
+		if lock.hasReport {
+			mergeDueCleanup(&res, lock.report)
+		}
+		return res, nil
+	}
+	defer func() {
+		if report := lock.release(); !report.OK {
+			mergeDueCleanup(&res, report)
+		}
+	}()
+
+	res.Transitioned, err = s.transitionSpace(ctx, spaceID)
+	return res, err
+}
+
+// compatibleCheckDue сохраняет прежнюю сигнатуру CheckDue. При подтверждённом
+// переходе и неуспешном освобождении блокировок результат остаётся true, но
+// возвращается ErrUnavailable: HTTP-слой игнорирует ошибку для ответа.
+func compatibleCheckDue(result dueResult, err error) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !acquired {
-		return false, nil
+	if result.CleanupFailed {
+		return result.Transitioned, ErrUnavailable
 	}
-	defer release()
-
-	return s.transitionToPurging(ctx, spaceID)
+	return result.Transitioned, nil
 }
 
-// lockPass берёт advisory-блокировки прохода очистки и сверки экспорта на
-// выделенном соединении. acquired == false означает, что проход уже идёт:
-// вызывающая сторона пропускает работу, не дожидаясь блокировки.
-func (s *Service) lockPass(ctx context.Context) (release func(), acquired bool, err error) {
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return nil, false, unavailable(err)
+func mergeDueCleanup(result *dueResult, report LockReport) {
+	result.CleanupFailed = true
+	if reason := cleanupReason(report); reason != "" {
+		result.CleanupReason = reason
 	}
-
-	var purgeLocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, PurgeLockKey).
-		Scan(&purgeLocked); err != nil {
-		conn.Release()
-		return nil, false, unavailable(err)
-	}
-	if !purgeLocked {
-		conn.Release()
-		return nil, false, nil
-	}
-
-	// Та же блокировка, что у создания и сверки экспорта: незавершённая
-	// загрузка не может оставить объект без записи в манифесте.
-	var exportLocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, export.ReconcileLockKey).
-		Scan(&exportLocked); err != nil {
-		unlockAdvisory(conn, PurgeLockKey)
-		conn.Release()
-		return nil, false, unavailable(err)
-	}
-	if !exportLocked {
-		unlockAdvisory(conn, PurgeLockKey)
-		conn.Release()
-		return nil, false, nil
-	}
-
-	return func() {
-		unlockAdvisory(conn, export.ReconcileLockKey)
-		unlockAdvisory(conn, PurgeLockKey)
-		conn.Release()
-	}, true, nil
-}
-
-func unlockAdvisory(conn *pgxpool.Conn, key int64) {
-	unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, key)
 }
 
 // transitionToPurging фиксирует переход pending_deletion → purging отдельной
@@ -231,7 +344,7 @@ func (s *Service) transitionToPurging(ctx context.Context, spaceID string) (bool
 		return false, nil
 	}
 	if deletionStart == nil || purgeNotBefore == nil {
-		return false, fmt.Errorf("%w: у пространства нет срока очистки", ErrUnavailable)
+		return false, permanentData("у пространства нет срока очистки")
 	}
 
 	lastAuthority, err := lastRequiredAuthorityEnd(ctx, tx, spaceID)
@@ -315,7 +428,7 @@ func (s *Service) purgeSpace(ctx context.Context, spaceID string) (bool, error) 
 		}
 		seen += extra
 		if attempt == manifestAttempts-1 {
-			return false, fmt.Errorf("%w: манифест S3 не стабилизировался", ErrUnavailable)
+			return false, permanentData("манифест S3 не стабилизировался")
 		}
 	}
 
@@ -365,7 +478,7 @@ func (s *Service) ensureManifest(ctx context.Context, spaceID string) (int, erro
 		items, err := s.objects.ListObjects(listCtx, s.options.ObjectPrefix+accountID+"/")
 		cancel()
 		if err != nil {
-			return 0, fmt.Errorf("%w: перечисление объектов не выполнено", ErrUnavailable)
+			return 0, storageUnavailable(err, "перечисление объектов не выполнено")
 		}
 		for _, item := range items {
 			keys[item.Key] = struct{}{}
@@ -375,7 +488,7 @@ func (s *Service) ensureManifest(ctx context.Context, spaceID string) (int, erro
 	inserted := 0
 	for key := range keys {
 		if !validObjectKey(key, s.options.ObjectPrefix, allowed) {
-			return 0, fmt.Errorf("%w: ключ манифеста вне пространства", ErrUnavailable)
+			return 0, permanentData("ключ манифеста вне пространства")
 		}
 	}
 	if len(keys) == 0 {
@@ -432,14 +545,14 @@ func (s *Service) deleteManifestObjects(ctx context.Context, spaceID string) err
 			if !validObjectKey(key, s.options.ObjectPrefix, allowed) {
 				// Произвольный ключ не удаляется: очистка останавливается,
 				// пространство остаётся в purging для разбора.
-				return fmt.Errorf("%w: ключ объекта вне пространства", ErrUnavailable)
+				return permanentData("ключ объекта вне пространства")
 			}
 			deleteCtx, cancel := context.WithTimeout(ctx, s.options.S3OperationTimeout)
 			err := s.objects.DeleteObject(deleteCtx, key)
 			cancel()
 			if err != nil {
 				if firstErr == nil {
-					firstErr = fmt.Errorf("%w: удаление объекта не выполнено", ErrUnavailable)
+					firstErr = storageUnavailable(err, "удаление объекта не выполнено")
 				}
 				continue
 			}
@@ -535,7 +648,7 @@ func (s *Service) purgeRows(ctx context.Context, spaceID string) (bool, error) {
 		return false, err
 	}
 	if remaining > 0 {
-		return false, fmt.Errorf("%w: манифест S3 не завершён", ErrUnavailable)
+		return false, permanentData("манифест S3 не завершён")
 	}
 
 	accountIDs, err := s.spaceAccountIDsTx(ctx, tx, spaceID)

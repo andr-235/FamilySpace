@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/andr-235/familyspace/core/internal/notification"
@@ -144,6 +143,15 @@ type Service struct {
 	objects ObjectStore
 	now     func() time.Time
 	options Options
+
+	// acquireLocker — тестовая граница захвата advisory-блокировок. В
+	// production используется acquirePoolLocker; раздел 2 заменит её
+	// вызовом pgadvisory.Guard.
+	acquireLocker func(context.Context) (passLocker, error)
+
+	// passSteps — внутренняя тестовая граница шагов прохода. В production
+	// nil и используются реальные методы Service; публичный API не меняется.
+	passSteps *passSteps
 }
 
 // New создаёт сервис с системными часами.
@@ -164,7 +172,9 @@ func NewWithOptions(pool *pgxpool.Pool, objects ObjectStore, now func() time.Tim
 	if now == nil {
 		now = time.Now
 	}
-	return &Service{pool: pool, objects: objects, now: now, options: options.normalized()}
+	service := &Service{pool: pool, objects: objects, now: now, options: options.normalized()}
+	service.acquireLocker = service.acquirePoolLocker
+	return service
 }
 
 // Now возвращает текущее время сервиса в UTC с точностью PostgreSQL.
@@ -637,9 +647,26 @@ func utcPointer(value *time.Time) *time.Time {
 }
 
 func unavailable(err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		return fmt.Errorf("%w: код %s", ErrUnavailable, pgErr.Code)
+	if err == nil {
+		return ErrUnavailable
+	}
+	if errors.Is(err, ErrUnavailable) {
+		return err
+	}
+	if typedPostgres(err) {
+		// Типизированная причина сохраняется для errors.As и классификации по
+		// SQLSTATE, но безопасное сообщение не содержит исходного текста.
+		return postgresUnavailable(err)
+	}
+	if errors.Is(err, errLockManagement) {
+		return fmt.Errorf("%w: %w", ErrUnavailable, &safeCause{
+			message: "ошибка управления advisory-блокировками",
+			cause:   err,
+		})
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errPermanentData) || errors.Is(err, errIncompleteWork) {
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	return ErrUnavailable
 }
