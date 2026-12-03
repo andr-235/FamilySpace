@@ -45,6 +45,22 @@ func integrationPool(t *testing.T, dsn string, maxConns int32) *pgxpool.Pool {
 	return pool
 }
 
+// acquireForTest освобождает Guard при завершении теста, в том числе после
+// t.Fatalf: иначе pool.Close в Cleanup ждёт возврата соединения и весь прогон
+// зависает до таймаута пакета.
+func acquireForTest(t *testing.T, pool *pgxpool.Pool, keys ...int64) AcquireResult {
+	t.Helper()
+	result := Acquire(context.Background(), pool, keys...)
+	if result.Guard != nil {
+		t.Cleanup(func() {
+			if report := result.Guard.Release(); !report.OK {
+				t.Logf("cleanup Release: %+v", report)
+			}
+		})
+	}
+	return result
+}
+
 func observerConn(t *testing.T, dsn string) *pgx.Conn {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -85,10 +101,10 @@ func backendPID(t *testing.T, conn interface {
 	return pid
 }
 
-func guardPID(t *testing.T, g *guard) int64 {
+func guardPID(t *testing.T, g *Guard) int64 {
 	t.Helper()
 	var pid int64
-	if err := g.conn.queryRow(context.Background(), `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+	if err := g.inner.conn.queryRow(context.Background(), `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 		t.Fatal("не удалось прочитать backend PID Guard")
 	}
 	return pid
@@ -109,6 +125,28 @@ func lockCountForPIDKey(ctx context.Context, conn interface {
 		pid, key,
 	).Scan(&count)
 	return count, err
+}
+
+func tryLock(ctx context.Context, conn interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, key int64) (bool, error) {
+	var locked bool
+	err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked)
+	return locked, err
+}
+
+func unlockKey(ctx context.Context, conn interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, key int64) (bool, error) {
+	var unlocked bool
+	err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1)`, key).Scan(&unlocked)
+	return unlocked, err
+}
+
+func unlockOnDedicated(ctx context.Context, conn dedicatedConn, key int64) (bool, error) {
+	var unlocked bool
+	err := conn.queryRow(ctx, unlockLockSQL, key).Scan(&unlocked)
+	return unlocked, err
 }
 
 func waitUntil(t *testing.T, what string, timeout time.Duration, condition func(context.Context) (bool, error)) {
@@ -158,31 +196,283 @@ func waitLockGoneForPID(t *testing.T, observer *pgx.Conn, pid, key int64) {
 		})
 }
 
+func requireLockOnPID(t *testing.T, observer *pgx.Conn, pid, key int64) {
+	t.Helper()
+	count, err := lockCountForPIDKey(context.Background(), observer, pid, key)
+	if err != nil {
+		t.Fatal("не удалось прочитать pg_locks")
+	}
+	if count == 0 {
+		t.Fatalf("key=%d отсутствует на pid=%d", key, pid)
+	}
+}
+
+func requireNoLockOnPID(t *testing.T, observer *pgx.Conn, pid, key int64) {
+	t.Helper()
+	count, err := lockCountForPIDKey(context.Background(), observer, pid, key)
+	if err != nil {
+		t.Fatal("не удалось прочитать pg_locks")
+	}
+	if count != 0 {
+		t.Fatalf("key=%d неожиданно удерживается pid=%d (count=%d)", key, pid, count)
+	}
+}
+
+func requireKeysAvailable(t *testing.T, observer *pgx.Conn, keys []int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, key := range keys {
+		locked, err := tryLock(ctx, observer, key)
+		if err != nil || !locked {
+			t.Fatalf("key=%d недоступен после Release: locked=%v err=%v", key, locked, err)
+		}
+		unlocked, err := unlockKey(ctx, observer, key)
+		if err != nil || !unlocked {
+			t.Fatalf("key=%d не освобождён наблюдателем: unlocked=%v err=%v", key, unlocked, err)
+		}
+	}
+}
+
+func integrationServerVersion(t *testing.T, conn *pgx.Conn) string {
+	t.Helper()
+	var version string
+	if err := conn.QueryRow(context.Background(), `SELECT version()`).Scan(&version); err != nil {
+		t.Fatal("не удалось прочитать версию PostgreSQL")
+	}
+	return version
+}
+
 func TestGuardIntegrationCleanConnection(t *testing.T) {
 	dsn := integrationDSN(t)
 	pool := integrationPool(t, dsn, 1)
 	observer := observerConn(t, dsn)
+	t.Logf("postgres: %s", integrationServerVersion(t, observer))
 
 	keys := []int64{testKey(t), testKey(t)}
-	result := prepare(context.Background(), pool, keys)
-	if result.outcome != prepareReady || result.guard == nil {
-		t.Fatalf("outcome=%v err=%v, ожидалось чистое соединение", result.outcome, result.err)
+	result := acquireForTest(t, pool, keys...)
+	if result.Outcome != AcquireAcquired || result.Guard == nil {
+		t.Fatalf("outcome=%v err=%v, ожидался успешный захват", result.Outcome, result.Err)
 	}
-	defer result.guard.release()
-
-	if result.attempts != 1 || len(result.closeReports) != 0 {
-		t.Fatalf("attempts=%d reports=%d, ожидалась одна проверка без исключения", result.attempts, len(result.closeReports))
-	}
-	pid := guardPID(t, result.guard)
+	pid := guardPID(t, result.Guard)
 	for _, key := range keys {
-		count, err := lockCountForPIDKey(context.Background(), observer, pid, key)
+		requireLockOnPID(t, observer, pid, key)
+	}
+
+	report := result.Guard.Release()
+	if !report.OK {
+		t.Fatalf("Release = %+v", report)
+	}
+	for _, key := range keys {
+		requireNoLockOnPID(t, observer, pid, key)
+	}
+	requireKeysAvailable(t, observer, keys)
+	if pool.Stat().AcquiredConns() != 0 {
+		t.Fatalf("pool acquired=%d после Release", pool.Stat().AcquiredConns())
+	}
+}
+
+func TestGuardIntegrationOtherConnectionCannotAcquire(t *testing.T) {
+	dsn := integrationDSN(t)
+	pool := integrationPool(t, dsn, 1)
+	other := observerConn(t, dsn)
+	observer := observerConn(t, dsn)
+
+	keys := []int64{testKey(t), testKey(t)}
+	result := acquireForTest(t, pool, keys...)
+	if result.Outcome != AcquireAcquired || result.Guard == nil {
+		t.Fatalf("outcome=%v err=%v", result.Outcome, result.Err)
+	}
+	pid := guardPID(t, result.Guard)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, key := range keys {
+		locked, err := tryLock(ctx, other, key)
 		if err != nil {
-			t.Fatal("не удалось прочитать pg_locks")
+			t.Fatalf("key=%d: %v", key, err)
 		}
-		if count != 0 {
-			t.Fatalf("проверка acquire-нула advisory-блокировку key=%d на pid=%d", key, pid)
+		if locked {
+			t.Fatalf("другое соединение захватило key=%d при живом Guard pid=%d", key, pid)
 		}
 	}
+
+	firstRelease := result.Guard.Release()
+	secondRelease := result.Guard.Release()
+	if !firstRelease.OK || !secondRelease.OK {
+		t.Fatalf("Release = %+v / %+v", firstRelease, secondRelease)
+	}
+	requireKeysAvailable(t, observer, keys)
+	if pool.Stat().AcquiredConns() != 0 {
+		t.Fatalf("pool acquired=%d после Release", pool.Stat().AcquiredConns())
+	}
+}
+
+func TestGuardIntegrationFirstKeyBusy(t *testing.T) {
+	dsn := integrationDSN(t)
+	pool := integrationPool(t, dsn, 1)
+	external := observerConn(t, dsn)
+	observer := observerConn(t, dsn)
+	key1 := testKey(t)
+	key2 := testKey(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if locked, err := tryLock(ctx, external, key1); err != nil || !locked {
+		t.Fatalf("внешняя блокировка key1 не захвачена: locked=%v err=%v", locked, err)
+	}
+	externalPID := backendPID(t, external)
+
+	result := acquireForTest(t, pool, key1, key2)
+	if result.Outcome != AcquireBusy || !result.Busy || result.Key != key1 || !result.HasKey {
+		t.Fatalf("result=%+v, ожидался Busy key1", result)
+	}
+	if result.Guard != nil {
+		t.Fatal("Guard создан при занятом первом ключе")
+	}
+	requireLockOnPID(t, observer, externalPID, key1)
+	if pool.Stat().AcquiredConns() != 0 {
+		t.Fatalf("pool acquired=%d после Busy", pool.Stat().AcquiredConns())
+	}
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal("не удалось получить соединение пула для проверки")
+	}
+	pid := backendPID(t, conn)
+	requireNoLockOnPID(t, observer, pid, key1)
+	requireNoLockOnPID(t, observer, pid, key2)
+	conn.Release()
+	if unlocked, err := unlockKey(ctx, external, key1); err != nil || !unlocked {
+		t.Fatalf("внешняя блокировка key1 не освобождена: unlocked=%v err=%v", unlocked, err)
+	}
+	t.Logf("postgres: key1 удерживался pid=%d; Guard вернул Busy и не содержал key2", externalPID)
+}
+
+func TestGuardIntegrationSecondKeyBusy(t *testing.T) {
+	dsn := integrationDSN(t)
+	pool := integrationPool(t, dsn, 1)
+	external := observerConn(t, dsn)
+	observer := observerConn(t, dsn)
+	key1 := testKey(t)
+	key2 := testKey(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if locked, err := tryLock(ctx, external, key2); err != nil || !locked {
+		t.Fatalf("внешняя блокировка key2 не захвачена: locked=%v err=%v", locked, err)
+	}
+	externalPID := backendPID(t, external)
+
+	result := acquireForTest(t, pool, key1, key2)
+	if result.Outcome != AcquireBusy || result.Key != key2 || result.Release == nil || !result.Release.OK {
+		t.Fatalf("result=%+v, ожидался Busy key2 с успешным освобождением key1", result)
+	}
+	if result.Guard != nil {
+		t.Fatal("Guard создан при занятом втором ключе")
+	}
+	requireLockOnPID(t, observer, externalPID, key2)
+	if pool.Stat().AcquiredConns() != 0 {
+		t.Fatalf("pool acquired=%d после частичного захвата", pool.Stat().AcquiredConns())
+	}
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal("не удалось получить соединение пула для проверки")
+	}
+	pid := backendPID(t, conn)
+	requireNoLockOnPID(t, observer, pid, key1)
+	requireNoLockOnPID(t, observer, pid, key2)
+	conn.Release()
+
+	// После освобождения внешней блокировки второй ключ доступен.
+	if unlocked, err := unlockKey(ctx, external, key2); err != nil || !unlocked {
+		t.Fatalf("внешняя блокировка key2 не освобождена: unlocked=%v err=%v", unlocked, err)
+	}
+	next := acquireForTest(t, pool, key1, key2)
+	if next.Outcome != AcquireAcquired || next.Guard == nil {
+		t.Fatalf("повторный Acquire: outcome=%v err=%v", next.Outcome, next.Err)
+	}
+	if report := next.Guard.Release(); !report.OK {
+		t.Fatalf("Release = %+v", report)
+	}
+	t.Logf("postgres: key2 удерживался pid=%d; key1 освобождён до возврата соединения", externalPID)
+}
+
+func TestGuardIntegrationRealUnlockFalse(t *testing.T) {
+	dsn := integrationDSN(t)
+	pool := integrationPool(t, dsn, 1)
+	observer := observerConn(t, dsn)
+	key1 := testKey(t)
+	key2 := testKey(t)
+
+	result := acquireForTest(t, pool, key1, key2)
+	if result.Outcome != AcquireAcquired || result.Guard == nil {
+		t.Fatalf("outcome=%v err=%v", result.Outcome, result.Err)
+	}
+	pid := guardPID(t, result.Guard)
+
+	// Тестовый хук: освобождаем последний учтённый ключ напрямую через
+	// внутреннее соединение Guard. Production API физическое соединение не
+	// отдаёт. Release должен увидеть реальный false.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	unlocked, err := unlockOnDedicated(ctx, result.Guard.inner.conn, key2)
+	if err != nil || !unlocked {
+		t.Fatalf("тестовое освобождение key2 не выполнено: unlocked=%v err=%v", unlocked, err)
+	}
+	requireNoLockOnPID(t, observer, pid, key2)
+	requireLockOnPID(t, observer, pid, key1)
+
+	report := result.Guard.Release()
+	if report.OK || !report.UnlockFalse || !report.Excluded {
+		t.Fatalf("Release = %+v, ожидался UnlockFalse с исключением", report)
+	}
+	if report.FailedKey != key2 || !report.HasFailedKey {
+		t.Fatalf("FailedKey=%d Has=%v, ожидался key2", report.FailedKey, report.HasFailedKey)
+	}
+	if pool.Stat().AcquiredConns() != 0 {
+		t.Fatalf("pool acquired=%d после исключения", pool.Stat().AcquiredConns())
+	}
+
+	waitSessionGone(t, observer, pid)
+	waitLockGoneForPID(t, observer, pid, key1)
+	requireKeysAvailable(t, observer, []int64{key1, key2})
+	t.Logf("postgres: pg_advisory_unlock(key2) вернул false; pid=%d исключён, key1 снят завершением сессии", pid)
+}
+
+func TestGuardIntegrationConcurrentOwnership(t *testing.T) {
+	dsn := integrationDSN(t)
+	poolA := integrationPool(t, dsn, 1)
+	poolB := integrationPool(t, dsn, 1)
+	observer := observerConn(t, dsn)
+	keys := []int64{testKey(t), testKey(t)}
+
+	first := acquireForTest(t, poolA, keys...)
+	if first.Outcome != AcquireAcquired || first.Guard == nil {
+		t.Fatalf("A: outcome=%v err=%v", first.Outcome, first.Err)
+	}
+	pidA := guardPID(t, first.Guard)
+
+	second := acquireForTest(t, poolB, keys...)
+	if second.Outcome != AcquireBusy || second.Guard != nil || second.Key != keys[0] {
+		t.Fatalf("B: result=%+v, ожидался Busy по первому ключу", second)
+	}
+	for _, key := range keys {
+		requireLockOnPID(t, observer, pidA, key)
+	}
+
+	if report := first.Guard.Release(); !report.OK {
+		t.Fatalf("A Release = %+v", report)
+	}
+	next := acquireForTest(t, poolB, keys...)
+	if next.Outcome != AcquireAcquired || next.Guard == nil {
+		t.Fatalf("B после Release A: outcome=%v err=%v", next.Outcome, next.Err)
+	}
+	if report := next.Guard.Release(); !report.OK {
+		t.Fatalf("B Release = %+v", report)
+	}
+	t.Logf("postgres: одновременное владение исключено; порядок ключей %v сохранён", keys)
 }
 
 func TestGuardIntegrationResidualExcludedAndRetried(t *testing.T) {
@@ -198,47 +488,37 @@ func TestGuardIntegrationResidualExcludedAndRetried(t *testing.T) {
 		t.Fatal("не удалось получить соединение A")
 	}
 	pidA := backendPID(t, conn)
-	var locked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked); err != nil || !locked {
+	if locked, err := tryLock(ctx, conn, key); err != nil || !locked {
 		conn.Release()
 		t.Fatalf("не удалось захватить тестовую блокировку: locked=%v err=%v", locked, err)
 	}
 	// Намеренное возвращение A в пул без unlock воспроизводит дефект.
 	conn.Release()
 
-	count, err := lockCountForPIDKey(ctx, observer, pidA, key)
-	if err != nil {
-		t.Fatal("не удалось прочитать pg_locks")
+	requireLockOnPID(t, observer, pidA, key)
+
+	result := acquireForTest(t, pool, key)
+	if result.Outcome != AcquireAcquired || result.Guard == nil {
+		t.Fatalf("outcome=%v err=%v, ожидалось чистое второе соединение", result.Outcome, result.Err)
 	}
-	if count == 0 {
-		t.Fatal("тестовая блокировка не осталась на соединении A")
+	if result.Attempts != 2 {
+		t.Fatalf("attempts=%d, ожидалось две попытки", result.Attempts)
+	}
+	if len(result.CloseReports) != 1 || result.CloseReports[0].Err != nil {
+		t.Fatalf("CloseReport = %v, ожидался один успешный Close", result.CloseReports)
 	}
 
-	result := prepare(context.Background(), pool, []int64{key})
-	if result.outcome != prepareReady || result.guard == nil {
-		t.Fatalf("outcome=%v err=%v, ожидалось чистое второе соединение", result.outcome, result.err)
-	}
-	defer result.guard.release()
-
-	if result.attempts != 2 {
-		t.Fatalf("attempts=%d, ожидалось две попытки", result.attempts)
-	}
-	if len(result.closeReports) != 1 || result.closeReports[0].Err != nil {
-		t.Fatalf("CloseReport = %v, ожидался один успешный Close", result.closeReports)
-	}
-
-	pidB := guardPID(t, result.guard)
+	pidB := guardPID(t, result.Guard)
 	if pidB == pidA {
 		t.Fatalf("второе соединение имеет тот же PID %d: физическое соединение не заменено", pidB)
 	}
-	countB, err := lockCountForPIDKey(context.Background(), observer, pidB, key)
-	if err != nil {
-		t.Fatal("не удалось прочитать pg_locks второго соединения")
-	}
-	if countB != 0 {
-		t.Fatalf("новое соединение B (pid=%d) содержит остаток key=%d", pidB, key)
-	}
+	// B — новое физическое соединение и законный владелец ключа; наследование
+	// остатка от A доказывается тем, что A исключён и его блокировка исчезла.
+	requireLockOnPID(t, observer, pidB, key)
 
+	if report := result.Guard.Release(); !report.OK {
+		t.Fatalf("Release = %+v", report)
+	}
 	waitSessionGone(t, observer, pidA)
 	waitLockGoneForPID(t, observer, pidA, key)
 	t.Logf("postgres: A pid=%d исключён, B pid=%d; остаток key=%d снят после завершения A", pidA, pidB, key)
@@ -270,12 +550,8 @@ func TestGuardIntegrationResidualOnBothUnknown(t *testing.T) {
 		second.Release()
 		t.Fatal("пул выдал одно физическое соединение дважды")
 	}
-	// Каждое соединение загрязнено своим ключом из проверяемого набора. Это
-	// детерминированно: оба соединения содержат остаток, порядок выдачи пула
-	// не влияет на результат.
 	for conn, key := range map[*pgxpool.Conn]int64{first: keyA, second: keyB} {
-		var locked bool
-		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked); err != nil || !locked {
+		if locked, err := tryLock(ctx, conn, key); err != nil || !locked {
 			first.Release()
 			second.Release()
 			t.Fatalf("не удалось захватить тестовую блокировку: locked=%v err=%v", locked, err)
@@ -284,12 +560,12 @@ func TestGuardIntegrationResidualOnBothUnknown(t *testing.T) {
 	first.Release()
 	second.Release()
 
-	result := prepare(context.Background(), pool, keys)
-	if result.outcome != prepareStatusUnknown || result.guard != nil {
-		t.Fatalf("outcome=%v guard=%v, ожидался StatusUnknown без Guard", result.outcome, result.guard)
+	result := acquireForTest(t, pool, keys...)
+	if result.Outcome != AcquireUnknown || result.Guard != nil {
+		t.Fatalf("outcome=%v guard=%v, ожидался Unknown без Guard", result.Outcome, result.Guard)
 	}
-	if result.attempts != 2 || len(result.closeReports) != 2 {
-		t.Fatalf("attempts=%d reports=%d, ожидались две попытки и два исключения", result.attempts, len(result.closeReports))
+	if result.Attempts != 2 || len(result.CloseReports) != 2 {
+		t.Fatalf("attempts=%d reports=%d, ожидались две попытки и два исключения", result.Attempts, len(result.CloseReports))
 	}
 
 	waitSessionGone(t, observer, pidA)
@@ -314,29 +590,24 @@ func TestGuardIntegrationRepeatedAcquireDetected(t *testing.T) {
 	}
 	pidA := backendPID(t, conn)
 	for i := 0; i < 2; i++ {
-		var locked bool
-		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked); err != nil || !locked {
+		if locked, err := tryLock(ctx, conn, key); err != nil || !locked {
 			conn.Release()
 			t.Fatalf("повторный захват %d не выполнен: locked=%v err=%v", i+1, locked, err)
 		}
 	}
 	conn.Release()
 
-	count, err := lockCountForPIDKey(ctx, observer, pidA, key)
-	if err != nil {
-		t.Fatal("не удалось прочитать pg_locks")
-	}
-	if count == 0 {
-		t.Fatal("повторно приобретённый ключ не виден в pg_locks")
-	}
+	requireLockOnPID(t, observer, pidA, key)
 
-	result := prepare(context.Background(), pool, []int64{key})
-	if result.outcome != prepareReady || result.guard == nil {
-		t.Fatalf("outcome=%v err=%v, ожидалось исключение и чистое второе соединение", result.outcome, result.err)
+	result := acquireForTest(t, pool, key)
+	if result.Outcome != AcquireAcquired || result.Guard == nil {
+		t.Fatalf("outcome=%v err=%v, ожидалось исключение и чистое второе соединение", result.Outcome, result.Err)
 	}
-	defer result.guard.release()
-	if result.attempts != 2 || len(result.closeReports) != 1 {
-		t.Fatalf("attempts=%d reports=%d, ожидалось одно исключение", result.attempts, len(result.closeReports))
+	if result.Attempts != 2 || len(result.CloseReports) != 1 {
+		t.Fatalf("attempts=%d reports=%d, ожидалось одно исключение", result.Attempts, len(result.CloseReports))
+	}
+	if report := result.Guard.Release(); !report.OK {
+		t.Fatalf("Release = %+v", report)
 	}
 	waitSessionGone(t, observer, pidA)
 	waitLockGoneForPID(t, observer, pidA, key)
@@ -353,35 +624,23 @@ func TestGuardIntegrationForeignLockUntouched(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	foreignPID := backendPID(t, foreign)
-	var locked bool
-	if err := foreign.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked); err != nil || !locked {
+	if locked, err := tryLock(ctx, foreign, key); err != nil || !locked {
 		t.Fatalf("чужое соединение не захватило ключ: locked=%v err=%v", locked, err)
 	}
 
-	result := prepare(context.Background(), pool, []int64{key})
-	if result.outcome != prepareReady || result.guard == nil {
-		t.Fatalf("outcome=%v err=%v, ожидалось чистое соединение A", result.outcome, result.err)
+	result := acquireForTest(t, pool, key)
+	if result.Outcome != AcquireBusy || result.Guard != nil || result.Key != key {
+		t.Fatalf("result=%+v, ожидался Busy по чужому ключу", result)
 	}
-	defer result.guard.release()
-	if result.attempts != 1 || len(result.closeReports) != 0 {
-		t.Fatalf("attempts=%d reports=%d, чужое владение не является остатком A", result.attempts, len(result.closeReports))
-	}
+	requireLockOnPID(t, observer, foreignPID, key)
 
-	count, err := lockCountForPIDKey(ctx, observer, foreignPID, key)
+	conn, err := pool.Acquire(ctx)
 	if err != nil {
-		t.Fatal("не удалось прочитать pg_locks")
+		t.Fatal("не удалось получить соединение пула")
 	}
-	if count == 0 {
-		t.Fatal("блокировка чужого соединения снята проверкой")
-	}
-	guardPIDValue := guardPID(t, result.guard)
-	guardCount, err := lockCountForPIDKey(ctx, observer, guardPIDValue, key)
-	if err != nil {
-		t.Fatal("не удалось прочитать pg_locks")
-	}
-	if guardCount != 0 {
-		t.Fatalf("соединение A (pid=%d) содержит чужой ключ", guardPIDValue)
-	}
+	guardPIDValue := backendPID(t, conn)
+	requireNoLockOnPID(t, observer, guardPIDValue, key)
+	conn.Release()
 	t.Logf("postgres: блокировка pid=%d сохранена; соединение pid=%d чистое", foreignPID, guardPIDValue)
 }
 
@@ -417,8 +676,7 @@ func TestGuardIntegrationBigintKeyMapping(t *testing.T) {
 		1234567890123,
 	}
 	for _, key := range keys {
-		var locked bool
-		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked); err != nil || !locked {
+		if locked, err := tryLock(ctx, conn, key); err != nil || !locked {
 			t.Fatalf("не удалось захватить key=%d: locked=%v err=%v", key, locked, err)
 		}
 	}
@@ -463,14 +721,12 @@ func TestGuardIntegrationBigintKeyMapping(t *testing.T) {
 	}
 
 	for _, key := range keys {
-		var unlocked bool
-		if err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1)`, key).Scan(&unlocked); err != nil || !unlocked {
+		if unlocked, err := unlockKey(ctx, conn, key); err != nil || !unlocked {
 			t.Fatalf("unlock key=%d не выполнен: unlocked=%v err=%v", key, unlocked, err)
 		}
 	}
 
 	// Пара int4/int4 имеет objsubid = 2 и не должна смешиваться с bigint.
-	// Ключ (0, 1) в bigint-пространстве соответствует key = 1.
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1::int4, $2::int4)`, int32(0), int32(1)); err != nil {
 		t.Fatalf("пара int4/int4 не захвачена: %v", err)
 	}
@@ -492,9 +748,8 @@ func TestGuardIntegrationBigintKeyMapping(t *testing.T) {
 	if otherKey == 0 {
 		otherKey = 2
 	}
-	var otherLocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, otherKey).Scan(&otherLocked); err != nil || !otherLocked {
-		t.Fatalf("дополнительный ключ не захвачен: locked=%v err=%v", otherLocked, err)
+	if locked, err := tryLock(ctx, conn, otherKey); err != nil || !locked {
+		t.Fatalf("дополнительный ключ не захвачен: locked=%v err=%v", locked, err)
 	}
 	otherCount, err := checkResidualLocks(ctx, directDedicated{conn: conn}, keys)
 	if err != nil {
@@ -503,9 +758,8 @@ func TestGuardIntegrationBigintKeyMapping(t *testing.T) {
 	if otherCount != 0 {
 		t.Fatalf("непереданный ключ принят за остаток проверяемого набора: count=%d", otherCount)
 	}
-	var otherUnlocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1)`, otherKey).Scan(&otherUnlocked); err != nil || !otherUnlocked {
-		t.Fatalf("дополнительный ключ не освобождён: unlocked=%v err=%v", otherUnlocked, err)
+	if unlocked, err := unlockKey(ctx, conn, otherKey); err != nil || !unlocked {
+		t.Fatalf("дополнительный ключ не освобождён: unlocked=%v err=%v", unlocked, err)
 	}
 
 	t.Logf("postgres: bigint-ключи (включая 0, ±1, MaxInt64, MinInt64) восстановлены из classid/objid; objsubid=1 не смешан с парой int4")
@@ -525,8 +779,7 @@ func TestGuardIntegrationRepeatedExclusionDoesNotLeak(t *testing.T) {
 			t.Fatal("не удалось получить соединение A")
 		}
 		pid := backendPID(t, conn)
-		var locked bool
-		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked); err != nil || !locked {
+		if locked, err := tryLock(ctx, conn, key); err != nil || !locked {
 			conn.Release()
 			cancel()
 			t.Fatalf("прогон %d: блокировка не захвачена: locked=%v err=%v", run, locked, err)
@@ -534,14 +787,16 @@ func TestGuardIntegrationRepeatedExclusionDoesNotLeak(t *testing.T) {
 		conn.Release()
 		cancel()
 
-		result := prepare(context.Background(), pool, []int64{key})
-		if result.outcome != prepareReady || result.guard == nil {
-			t.Fatalf("прогон %d: outcome=%v err=%v", run, result.outcome, result.err)
+		result := acquireForTest(t, pool, key)
+		if result.Outcome != AcquireAcquired || result.Guard == nil {
+			t.Fatalf("прогон %d: outcome=%v err=%v", run, result.Outcome, result.Err)
 		}
-		if result.attempts != 2 || len(result.closeReports) != 1 {
-			t.Fatalf("прогон %d: attempts=%d reports=%d", run, result.attempts, len(result.closeReports))
+		if result.Attempts != 2 || len(result.CloseReports) != 1 {
+			t.Fatalf("прогон %d: attempts=%d reports=%d", run, result.Attempts, len(result.CloseReports))
 		}
-		result.guard.release()
+		if report := result.Guard.Release(); !report.OK {
+			t.Fatalf("прогон %d: Release=%+v", run, report)
+		}
 		waitSessionGone(t, observer, pid)
 		waitLockGoneForPID(t, observer, pid, key)
 	}
@@ -558,12 +813,12 @@ func TestGuardIntegrationErrorsAreReturned(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	result := prepare(ctx, pool, []int64{})
-	if result.outcome != prepareFailed || !errors.Is(result.err, ErrNoKeys) {
-		t.Fatalf("outcome=%v err=%v, ожидался отказ пустого набора", result.outcome, result.err)
+	result := Acquire(ctx, pool)
+	if result.Outcome != AcquireFailed || !errors.Is(result.Err, ErrNoKeys) {
+		t.Fatalf("outcome=%v err=%v, ожидался отказ пустого набора", result.Outcome, result.Err)
 	}
-	result = prepare(ctx, pool, []int64{1, 1})
-	if result.outcome != prepareFailed || !errors.Is(result.err, ErrDuplicateKey) {
-		t.Fatalf("outcome=%v err=%v, ожидался отказ дубликата", result.outcome, result.err)
+	result = Acquire(ctx, pool, 1, 1)
+	if result.Outcome != AcquireFailed || !errors.Is(result.Err, ErrDuplicateKey) {
+		t.Fatalf("outcome=%v err=%v, ожидался отказ дубликата", result.Outcome, result.Err)
 	}
 }
