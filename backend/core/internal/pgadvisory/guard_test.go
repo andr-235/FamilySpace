@@ -185,6 +185,10 @@ type fakeConnector struct {
 	conns []*fakeDedicatedConn
 	errs  []error
 
+	// onAcquire позволяет смоделировать медленное получение соединения,
+	// включая перевод управляемых часов без реального ожидания.
+	onAcquire func()
+
 	acquireCalls int
 	order        *[]string
 }
@@ -193,6 +197,9 @@ func (f *fakeConnector) acquire(ctx context.Context) (dedicatedConn, error) {
 	f.acquireCalls++
 	if f.order != nil {
 		*f.order = append(*f.order, "acquire")
+	}
+	if f.onAcquire != nil {
+		f.onAcquire()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -496,7 +503,11 @@ func TestAcquireDoesNotAcquireAfterParentCancelled(t *testing.T) {
 	}
 }
 
-func TestCleanupBudgetExpiresWithoutUnboundedWait(t *testing.T) {
+// TestExclusionCloseIsBoundedByAllocatedReserve фиксирует замену абсолютного
+// дедлайна: первое исключение выделяет 1 секунду от fake-часов, поэтому при
+// часах в прошлом Close получает уже истёкший контекст и не ждёт. Повторный
+// Acquire использует тот же остаток бюджета и не создаёт новый.
+func TestExclusionCloseIsBoundedByAllocatedReserve(t *testing.T) {
 	nowCalls := 0
 	clock := func() time.Time {
 		nowCalls++
@@ -525,11 +536,18 @@ func TestCleanupBudgetExpiresWithoutUnboundedWait(t *testing.T) {
 		t.Fatalf("hijack=%d close=%d release=%d", first.hijackCalls, first.closeCalls, first.releaseCalls)
 	}
 	if len(result.CloseReports) != 1 || !errors.Is(result.CloseReports[0].Err, context.DeadlineExceeded) {
-		t.Fatalf("CloseReport = %v, ожидалась ошибка истёкшего бюджета", result.CloseReports)
+		t.Fatalf("CloseReport = %v, ожидалась ошибка истёкшего выделенного интервала", result.CloseReports)
+	}
+	if got, want := result.Guard.inner.budget.remaining, cleanupBudgetTimeout-closeTimeout; got != want {
+		t.Fatalf("остаток бюджета = %s, ожидался %s после одного исключения", got, want)
 	}
 }
 
-func TestAcquireSecondExclusionUsesOriginalCleanupDeadline(t *testing.T) {
+// TestSecondExclusionAllocatesFromRemainingBudget фиксирует новую модель:
+// каждое предварительное исключение списывает свою 1 секунду из сохранённого
+// остатка. Второе исключение получает полную 1 секунду от текущего момента, а
+// не остаток старого абсолютного дедлайна.
+func TestSecondExclusionAllocatesFromRemainingBudget(t *testing.T) {
 	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	current := t0
 	clock := func() time.Time { return current }
@@ -550,8 +568,9 @@ func TestAcquireSecondExclusionUsesOriginalCleanupDeadline(t *testing.T) {
 				return
 			}
 			firstDeadline = deadline
-			// Между первым и вторым исключением прошло 3,5 секунды,
-			// то есть от общего бюджета осталось 500 мс.
+			// Между первым и вторым исключением прошло 3,5 секунды.
+			// Бюджет хранится как длительность: после первого исключения
+			// осталось 3 секунды, поэтому второе получает свою 1 секунду.
 			current = t0.Add(3500 * time.Millisecond)
 		},
 	}
@@ -588,16 +607,15 @@ func TestAcquireSecondExclusionUsesOriginalCleanupDeadline(t *testing.T) {
 		t.Fatal("второй Close выполнен без дедлайна")
 	}
 
-	budgetDeadline := t0.Add(cleanupBudgetTimeout)
-	if secondDeadline.After(budgetDeadline) {
-		t.Fatalf("второй Close получил дедлайн %s при исходном общем бюджете %s: создан новый полный бюджет вместо остатка %s",
-			secondDeadline, budgetDeadline, budgetDeadline.Sub(secondCalledAt))
+	if want := secondCalledAt.Add(closeTimeout); !secondDeadline.Equal(want) {
+		t.Fatalf("второй Close получил дедлайн %s, ожидался %s (полная секунда из остатка бюджета)",
+			secondDeadline, want)
 	}
-	if !secondDeadline.Equal(budgetDeadline) {
-		t.Fatalf("второй Close получил дедлайн %s, ожидался исходный общий дедлайн %s", secondDeadline, budgetDeadline)
+	if oldAbsolute := t0.Add(cleanupBudgetTimeout); secondDeadline.Equal(oldAbsolute) {
+		t.Fatalf("второй Close получил старый абсолютный дедлайн %s: бюджет снова хранится как дедлайн", oldAbsolute)
 	}
-	if remaining := secondDeadline.Sub(secondCalledAt); remaining != 500*time.Millisecond {
-		t.Fatalf("второй Close ограничен %s, ожидался остаток общего бюджета 500ms", remaining)
+	if remaining := secondDeadline.Sub(secondCalledAt); remaining != closeTimeout {
+		t.Fatalf("второй Close ограничен %s, ожидалась одна секунда", remaining)
 	}
 	if len(result.CloseReports) != 2 {
 		t.Fatalf("CloseReport = %d, ожидалось два", len(result.CloseReports))
@@ -1106,10 +1124,11 @@ func TestGuardReleaseAfterParentCancelUsesIndependentContext(t *testing.T) {
 	}
 }
 
-func TestGuardReleaseUsesOriginalBudgetDeadline(t *testing.T) {
-	// t0 относительно реального времени, чтобы deadline контекста был
-	// активен, но проверялся именно остаток общего бюджета.
-	t0 := time.Now().Add(-3 * time.Second)
+// TestReleaseComputesBudgetFromReleaseStart фиксирует устранённый дефект:
+// терминальный дедлайн вычисляется от момента Release, а не от Acquire.
+// Владение 120 секунд не уменьшает сохранённый остаток.
+func TestReleaseComputesBudgetFromReleaseStart(t *testing.T) {
+	t0 := time.Now()
 	clock := &testClock{at: t0}
 	conn := &fakeDedicatedConn{id: "A"}
 	connector := &fakeConnector{conns: []*fakeDedicatedConn{conn}}
@@ -1119,7 +1138,11 @@ func TestGuardReleaseUsesOriginalBudgetDeadline(t *testing.T) {
 		t.Fatalf("result=%+v", result)
 	}
 	conn.queryContexts = nil
-	clock.at = t0.Add(3500 * time.Millisecond)
+	clock.at = t0.Add(120 * time.Second)
+
+	if got := result.Guard.inner.budget.remaining; got != cleanupBudgetTimeout {
+		t.Fatalf("остаток бюджета после владения 120 с = %s, ожидался %s", got, cleanupBudgetTimeout)
+	}
 
 	report := result.Guard.Release()
 	if !report.OK {
@@ -1142,44 +1165,52 @@ func TestGuardReleaseUsesOriginalBudgetDeadline(t *testing.T) {
 	if len(unlockDeadlines) != 2 {
 		t.Fatalf("unlock deadlines = %d, ожидалось два", len(unlockDeadlines))
 	}
-	budgetDeadline := t0.Add(cleanupBudgetTimeout)
+	want := clock.at.Add(unlockTimeout)
 	for i, deadline := range unlockDeadlines {
-		if !deadline.Equal(budgetDeadline) {
-			t.Fatalf("unlock %d получил дедлайн %s, ожидался исходный общий %s", i, deadline, budgetDeadline)
+		if !deadline.Equal(want) {
+			t.Fatalf("unlock %d получил дедлайн %s, ожидался %s (от начала Release)", i, deadline, want)
 		}
 	}
 }
 
-func TestGuardReleaseExpiredBudgetExcludes(t *testing.T) {
-	// t0 заведомо в прошлом и для fake-часов, и для context.WithDeadline.
-	t0 := time.Now().Add(-10 * time.Second)
-	clock := &testClock{at: t0}
+// TestReleaseWithExhaustedBudgetSkipsUnlockAndExcludes проверяет защитную
+// границу нулевого остатка: новые unlock не отправляются, соединение
+// исключается, причиной остаётся исчерпание бюджета, а не ложный успех.
+func TestReleaseWithExhaustedBudgetSkipsUnlockAndExcludes(t *testing.T) {
 	conn := &fakeDedicatedConn{id: "A"}
 	connector := &fakeConnector{conns: []*fakeDedicatedConn{conn}}
-
-	result := acquireWith(context.Background(), connector, []int64{10}, clock.now)
+	result := acquireWith(context.Background(), connector, []int64{10}, fixedClock(time.Now()))
 	if result.Outcome != AcquireAcquired {
 		t.Fatalf("result=%+v", result)
 	}
 
-	conn.handler = func(sql string, _ []any) (fakeRow, bool) {
-		if sql == unlockLockSQL {
-			return fakeRow{err: context.DeadlineExceeded}, true
-		}
-		return fakeRow{}, false
-	}
+	result.Guard.inner.budget.remaining = 0
+	queriesBefore := conn.queryCalls
 	var closeCtxErr error
 	conn.onClose = func(ctx context.Context) { closeCtxErr = ctx.Err() }
 
 	report := result.Guard.Release()
-	if report.OK || report.UnlockError == nil || !report.Excluded {
+	if report.OK || !report.BudgetExhausted || !report.Excluded {
 		t.Fatalf("Release = %+v", report)
+	}
+	if report.Reason != ReasonAdvisoryCleanupBudgetExhausted {
+		t.Fatalf("Reason=%q, ожидалась причина исчерпания бюджета", report.Reason)
+	}
+	if !errors.Is(report.Err(), ErrCleanupBudgetExhausted) {
+		t.Fatalf("Err()=%v, потерян ErrCleanupBudgetExhausted", report.Err())
+	}
+	if conn.queryCalls != queriesBefore {
+		t.Fatalf("после исчерпания отправлены SQL: было %d, стало %d", queriesBefore, conn.queryCalls)
 	}
 	if conn.releaseCalls != 0 || conn.hijackCalls != 1 || conn.closeCalls != 1 {
 		t.Fatalf("release=%d hijack=%d close=%d", conn.releaseCalls, conn.hijackCalls, conn.closeCalls)
 	}
 	if !errors.Is(closeCtxErr, context.DeadlineExceeded) {
-		t.Fatalf("Close context err=%v, ожидался истёкший бюджет", closeCtxErr)
+		t.Fatalf("Close context err=%v, ожидался истёкший контекст", closeCtxErr)
+	}
+	if !errors.Is(report.CloseError, context.DeadlineExceeded) ||
+		report.CloseReason != ReasonAdvisoryConnectionCloseFailed {
+		t.Fatalf("CloseError=%v CloseReason=%q, причина Close потеряна", report.CloseError, report.CloseReason)
 	}
 }
 

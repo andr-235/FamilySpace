@@ -22,8 +22,8 @@ import (
 
 const (
 	// cleanupBudgetTimeout — утверждённый общий бюджет cleanup на проход.
-	// Он покрывает подготовку и завершение владения и не создаётся заново
-	// для второй попытки приобретения соединения.
+	// Он создаётся один раз при Acquire как оставшаяся длительность, не
+	// уменьшается во время владения и не пополняется при освобождении.
 	cleanupBudgetTimeout = 4 * time.Second
 	// unlockTimeout ограничивает одну операцию unlock внутри общего бюджета.
 	unlockTimeout = 1 * time.Second
@@ -79,6 +79,10 @@ var (
 	// ErrCloseFailed — локальное закрытие исключённого соединения не
 	// подтверждено. Это не заменяет доказательство завершения серверной сессии.
 	ErrCloseFailed = errors.New("pgadvisory: закрытие исключённого соединения не подтверждено")
+	// ErrCleanupBudgetExhausted — общий cleanup-дедлайн исчерпан до отправки
+	// следующей SQL-команды. Новые unlock не выполняются, соединение
+	// исключается, локальный транспорт закрывается по контракту pgx.
+	ErrCleanupBudgetExhausted = errors.New("pgadvisory: cleanup-бюджет исчерпан")
 )
 
 // Reason — безопасная структурированная причина для будущего доменного
@@ -86,11 +90,12 @@ var (
 type Reason string
 
 const (
-	ReasonPostgresUnavailable           Reason = "postgres_unavailable"
-	ReasonAdvisoryAcquireUnknown        Reason = "advisory_acquire_unknown"
-	ReasonAdvisoryUnlockFalse           Reason = "advisory_unlock_false"
-	ReasonAdvisoryUnlockFailed          Reason = "advisory_unlock_failed"
-	ReasonAdvisoryConnectionCloseFailed Reason = "advisory_connection_close_failed"
+	ReasonPostgresUnavailable            Reason = "postgres_unavailable"
+	ReasonAdvisoryAcquireUnknown         Reason = "advisory_acquire_unknown"
+	ReasonAdvisoryUnlockFalse            Reason = "advisory_unlock_false"
+	ReasonAdvisoryUnlockFailed           Reason = "advisory_unlock_failed"
+	ReasonAdvisoryConnectionCloseFailed  Reason = "advisory_connection_close_failed"
+	ReasonAdvisoryCleanupBudgetExhausted Reason = "advisory_cleanup_budget_exhausted"
 )
 
 // guardState — явная модель владения. Нулевое значение — Uninitialized;
@@ -119,39 +124,47 @@ type CloseReport struct {
 // ReleaseReport — результат освобождения учтённых ключей. OK означает, что
 // все ключи подтверждённо освобождены и соединение возвращено в пул.
 // UnlockError и CloseError сохраняются раздельно; HasFailedKey отличает
-// отсутствие проблемного ключа от валидного ключа 0. Reason — основная
-// причина неуспеха; CloseReason — отдельная безопасная категория отказа
-// Close, чтобы одновременная ошибка unlock и Close сохраняла обе причины без
-// выбора глобального приоритета.
+// отсутствие проблемного ключа от валидного ключа 0. BudgetExhausted означает,
+// что общий cleanup-дедлайн истёк до отправки следующей SQL-команды. Reason —
+// основная причина неуспеха; CloseReason — отдельная безопасная категория
+// отказа Close, чтобы одновременная ошибка unlock и Close сохраняла обе
+// причины без выбора глобального приоритета.
 type ReleaseReport struct {
-	OK           bool
-	FailedKey    int64
-	HasFailedKey bool
-	UnlockFalse  bool
-	UnlockError  error
-	CloseError   error
-	Excluded     bool
-	Reason       Reason
-	CloseReason  Reason
+	OK              bool
+	FailedKey       int64
+	HasFailedKey    bool
+	UnlockFalse     bool
+	UnlockError     error
+	CloseError      error
+	Excluded        bool
+	BudgetExhausted bool
+	Reason          Reason
+	CloseReason     Reason
 }
 
-// Err возвращает типизированную причину неуспеха, сохраняя обе ошибки
-// (unlock и Close) без взаимного перезаписывания.
+// Err возвращает типизированную причину неуспеха, сохраняя все причины
+// (unlock, исчерпание бюджета и Close) без взаимного перезаписывания.
 func (r ReleaseReport) Err() error {
 	if r.OK {
 		return nil
 	}
-	base := ErrGuardNotInitialized
+	var causes []error
 	switch {
 	case r.UnlockFalse:
-		base = fmt.Errorf("%w: key %d", ErrUnlockFalse, r.FailedKey)
+		causes = append(causes, fmt.Errorf("%w: key %d", ErrUnlockFalse, r.FailedKey))
 	case r.UnlockError != nil:
-		base = fmt.Errorf("%w: %w", ErrUnlockFailed, r.UnlockError)
+		causes = append(causes, fmt.Errorf("%w: %w", ErrUnlockFailed, r.UnlockError))
+	}
+	if r.BudgetExhausted {
+		causes = append(causes, ErrCleanupBudgetExhausted)
 	}
 	if r.CloseError != nil {
-		base = errors.Join(base, fmt.Errorf("%w: %w", ErrCloseFailed, r.CloseError))
+		causes = append(causes, fmt.Errorf("%w: %w", ErrCloseFailed, r.CloseError))
 	}
-	return base
+	if len(causes) == 0 {
+		return ErrGuardNotInitialized
+	}
+	return errors.Join(causes...)
 }
 
 // AcquireOutcome — результат захвата набора ключей. Busy означает
@@ -178,16 +191,17 @@ const (
 // после занятости. Release не nil, если ранее захваченные ключи освобождались
 // при частичном захвате.
 type AcquireResult struct {
-	Outcome      AcquireOutcome
-	Guard        *Guard
-	Key          int64
-	HasKey       bool
-	Busy         bool
-	Attempts     int
-	CloseReports []CloseReport
-	Release      *ReleaseReport
-	Err          error
-	Reason       Reason
+	Outcome         AcquireOutcome
+	Guard           *Guard
+	Key             int64
+	HasKey          bool
+	Busy            bool
+	BudgetExhausted bool
+	Attempts        int
+	CloseReports    []CloseReport
+	Release         *ReleaseReport
+	Err             error
+	Reason          Reason
 }
 
 // Guard — единственный владелец выделенного соединения. Копирование Guard
@@ -234,7 +248,7 @@ func acquireWith(ctx context.Context, source connector, keys []int64, now func()
 		return AcquireResult{Outcome: AcquireFailed, Err: err}
 	}
 
-	budget := newCleanupBudget(now)
+	budget := newCleanupBudget()
 	result := AcquireResult{Outcome: AcquireFailed}
 
 	for result.Attempts < maxPrepareAttempts {
@@ -255,19 +269,22 @@ func acquireWith(ctx context.Context, source connector, keys []int64, now func()
 		residual, checkErr := checkResidualLocks(ctx, conn, keys)
 		if checkErr != nil {
 			// Любая ошибка проверки означает отсутствие доказательства
-			// чистоты. Соединение не возвращается в пул.
-			result.CloseReports = append(result.CloseReports, excludeConn(conn, budget, now))
+			// чистоты. Соединение не возвращается в пул. Повторной попытки
+			// нет: ошибка проверки не доказывает, что новое соединение чище.
+			result.CloseReports = append(result.CloseReports, excludeConn(conn, &budget, now))
+			result.BudgetExhausted = budget.remaining <= 0
 			result.Err = checkErr
 			return result
 		}
 
 		if residual == 0 {
-			return captureAcquired(ctx, conn, keys, budget, now, result)
+			return captureAcquired(ctx, conn, keys, &budget, now, result)
 		}
 
 		// Остаток делает соединение небезопасным: Hijack + Close, без
-		// pg_advisory_unlock и без возврата в пул.
-		result.CloseReports = append(result.CloseReports, excludeConn(conn, budget, now))
+		// pg_advisory_unlock и без возврата в пул. Следующая попытка
+		// разрешена только при живом родительском контексте.
+		result.CloseReports = append(result.CloseReports, excludeConn(conn, &budget, now))
 	}
 
 	// Остаток найден на обеих попытках: захват ключей не выполняется, третья
@@ -281,7 +298,7 @@ func captureAcquired(
 	ctx context.Context,
 	conn dedicatedConn,
 	keys []int64,
-	budget cleanupBudget,
+	budget *cleanupBudget,
 	now func() time.Time,
 	result AcquireResult,
 ) AcquireResult {
@@ -332,10 +349,11 @@ func captureAcquired(
 			// Единый механизм освобождения: только подтверждённо
 			// захваченные ключи, обратный порядок, соединение в пул лишь
 			// после подтверждения.
-			report := releaseKeys(conn, acquired, budget, now)
+			report := releaseKeys(conn, acquired, *budget, now)
 			result.Release = &report
 			if !report.OK {
 				result.Outcome = AcquireFailed
+				result.BudgetExhausted = report.BudgetExhausted
 				result.Err = report.Err()
 				result.Reason = report.Reason
 				result.CloseReports = append(result.CloseReports, CloseReport{Err: report.CloseError, Reason: report.CloseReason})
@@ -354,20 +372,38 @@ func captureAcquired(
 		keys:     append([]int64(nil), keys...),
 		acquired: acquired,
 		state:    stateOwned,
-		budget:   budget,
+		budget:   *budget,
 		now:      now,
 	}}
 	return result
 }
 
 // releaseKeys — единый механизм освобождения для штатного Release и
-// частичного захвата. После первой ошибки или false оставшиеся ключи на этом
-// соединении не разблокируются.
+// частичного захвата. Терминальный дедлайн вычисляется один раз при входе из
+// сохранённого остатка и не пополняется. После первой ошибки, false или
+// исчерпания дедлайна оставшиеся ключи на этом соединении не разблокируются, а
+// Close ограничивается тем же дедлайном.
 func releaseKeys(conn dedicatedConn, acquired []int64, budget cleanupBudget, now func() time.Time) ReleaseReport {
 	report := ReleaseReport{}
+	deadline := budget.terminalDeadline(now)
 	for i := len(acquired) - 1; i >= 0; i-- {
 		key := acquired[i]
-		ctx, cancel := budget.unlockContext(now)
+
+		if budget.remaining <= 0 || !now().Before(deadline) {
+			// Дедлайн истёк до следующей SQL-команды: новый бюджет не
+			// создаётся, unlock не отправляется.
+			report.FailedKey = key
+			report.HasFailedKey = true
+			report.BudgetExhausted = true
+			report.Reason = ReasonAdvisoryCleanupBudgetExhausted
+			closeReport := excludeConnBefore(conn, now, deadline)
+			report.CloseError = closeReport.Err
+			report.CloseReason = closeReport.Reason
+			report.Excluded = true
+			return report
+		}
+
+		ctx, cancel := operationContext(now, deadline, unlockTimeout)
 		var unlocked bool
 		err := conn.queryRow(ctx, unlockLockSQL, key).Scan(&unlocked)
 		cancel()
@@ -377,10 +413,13 @@ func releaseKeys(conn dedicatedConn, acquired []int64, budget cleanupBudget, now
 			report.HasFailedKey = true
 			report.UnlockError = err
 			report.Reason = ReasonAdvisoryUnlockFailed
-			closeReport := excludeConn(conn, budget, now)
+			// Close входит в тот же терминальный дедлайн: новый полный
+			// бюджет после неуспешного unlock не выдаётся.
+			closeReport := excludeConnBefore(conn, now, deadline)
 			report.CloseError = closeReport.Err
 			report.CloseReason = closeReport.Reason
 			report.Excluded = true
+			noteTerminalDeadlineExhaustion(&report, now, deadline)
 			return report
 		}
 		if !unlocked {
@@ -388,10 +427,11 @@ func releaseKeys(conn dedicatedConn, acquired []int64, budget cleanupBudget, now
 			report.HasFailedKey = true
 			report.UnlockFalse = true
 			report.Reason = ReasonAdvisoryUnlockFalse
-			closeReport := excludeConn(conn, budget, now)
+			closeReport := excludeConnBefore(conn, now, deadline)
 			report.CloseError = closeReport.Err
 			report.CloseReason = closeReport.Reason
 			report.Excluded = true
+			noteTerminalDeadlineExhaustion(&report, now, deadline)
 			return report
 		}
 	}
@@ -399,6 +439,15 @@ func releaseKeys(conn dedicatedConn, acquired []int64, budget cleanupBudget, now
 	conn.release()
 	report.OK = true
 	return report
+}
+
+// noteTerminalDeadlineExhaustion фиксирует исчерпание общего терминального
+// дедлайна как дополнительный факт отчёта. Первичная причина (ошибка или false
+// unlock) и причина Close не перезаписываются.
+func noteTerminalDeadlineExhaustion(report *ReleaseReport, now func() time.Time, deadline time.Time) {
+	if !now().Before(deadline) {
+		report.BudgetExhausted = true
+	}
 }
 
 func (g *guard) release() ReleaseReport {
@@ -448,7 +497,7 @@ func (g *guard) exclude() CloseReport {
 		return CloseReport{Err: ErrGuardNotInitialized}
 	}
 
-	report := excludeConn(g.conn, g.budget, g.now)
+	report := excludeConn(g.conn, &g.budget, g.now)
 	g.state = stateExcluded
 	g.report = ReleaseReport{Excluded: true, CloseError: report.Err, CloseReason: report.Reason}
 	if report.Reason != "" {
@@ -457,34 +506,55 @@ func (g *guard) exclude() CloseReport {
 	return report
 }
 
-// cleanupBudget — единый дедлайн cleanup на проход. Повторное приобретение
-// соединения и последующее освобождение не создают новый бюджет.
+// cleanupBudget — единый расходуемый бюджет cleanup на цикл владения.
+// remaining хранится как оставшаяся длительность: она не уменьшается во время
+// владения, не пополняется и не пересоздаётся при повторном Acquire или
+// Release.
 type cleanupBudget struct {
-	deadline time.Time
+	remaining time.Duration
 }
 
-func newCleanupBudget(now func() time.Time) cleanupBudget {
-	return cleanupBudget{deadline: now().Add(cleanupBudgetTimeout)}
+func newCleanupBudget() cleanupBudget {
+	return cleanupBudget{remaining: cleanupBudgetTimeout}
 }
 
-// closeContext создаёт независимый от родительского контекста контекст
-// закрытия. Дедлайн не превышает ни closeTimeout, ни общий бюджет.
-func (b cleanupBudget) closeContext(now func() time.Time) (context.Context, context.CancelFunc) {
-	return b.operationContext(now, closeTimeout)
-}
-
-// unlockContext ограничивает один unlock одной секундой и остатком общего
-// бюджета. Он не продлевает бюджет после длительного владения Guard.
-func (b cleanupBudget) unlockContext(now func() time.Time) (context.Context, context.CancelFunc) {
-	return b.operationContext(now, unlockTimeout)
-}
-
-func (b cleanupBudget) operationContext(now func() time.Time, limit time.Duration) (context.Context, context.CancelFunc) {
-	deadline := now().Add(limit)
-	if b.deadline.Before(deadline) {
-		deadline = b.deadline
+// reserveExclusion консервативно списывает резерв за предварительное
+// исключение. Даже если Close завершился быстрее, резерв не возвращается.
+func (b *cleanupBudget) reserveExclusion(now func() time.Time) (context.Context, context.CancelFunc) {
+	allocated := closeTimeout
+	if allocated > b.remaining {
+		allocated = b.remaining
 	}
-	return context.WithDeadline(context.Background(), deadline)
+	if allocated < 0 {
+		allocated = 0
+	}
+	b.remaining -= allocated
+	if allocated == 0 {
+		return expiredContext()
+	}
+	return context.WithDeadline(context.Background(), now().Add(allocated))
+}
+
+// terminalDeadline — общий дедлайн терминальной фазы, вычисленный один раз
+// от момента её начала из сохранённого остатка.
+func (b cleanupBudget) terminalDeadline(now func() time.Time) time.Time {
+	return now().Add(b.remaining)
+}
+
+// operationContext ограничивает одну операцию терминальной фазы: не более
+// limit и не более общего дедлайна.
+func operationContext(now func() time.Time, deadline time.Time, limit time.Duration) (context.Context, context.CancelFunc) {
+	at := now().Add(limit)
+	if deadline.Before(at) {
+		at = deadline
+	}
+	return context.WithDeadline(context.Background(), at)
+}
+
+// expiredContext возвращает уже истёкший контекст с причиной
+// context.DeadlineExceeded. Контракт pgx всё равно закрывает локальный сокет.
+func expiredContext() (context.Context, context.CancelFunc) {
+	return context.WithDeadline(context.Background(), time.Now().Add(-time.Nanosecond))
 }
 
 // dedicatedConn — минимальная граница выделенного соединения. Она позволяет
@@ -547,10 +617,25 @@ func checkResidualLocks(ctx context.Context, conn dedicatedConn, keys []int64) (
 	return count, nil
 }
 
-func excludeConn(conn dedicatedConn, budget cleanupBudget, now func() time.Time) CloseReport {
+// excludeConn изымает соединение из пула и закрывает его, списывая
+// консервативный резерв за предварительное исключение.
+func excludeConn(conn dedicatedConn, budget *cleanupBudget, now func() time.Time) CloseReport {
 	raw := conn.hijack()
-	ctx, cancel := budget.closeContext(now)
+	ctx, cancel := budget.reserveExclusion(now)
 	defer cancel()
+	return finishClose(raw, ctx)
+}
+
+// excludeConnBefore закрывает соединение в пределах уже вычисленного
+// терминального дедлайна и не выделяет новый резерв.
+func excludeConnBefore(conn dedicatedConn, now func() time.Time, deadline time.Time) CloseReport {
+	raw := conn.hijack()
+	ctx, cancel := operationContext(now, deadline, closeTimeout)
+	defer cancel()
+	return finishClose(raw, ctx)
+}
+
+func finishClose(raw closeableConn, ctx context.Context) CloseReport {
 	err := raw.Close(ctx)
 	report := CloseReport{Err: err}
 	if err != nil {

@@ -68,15 +68,14 @@ func TestExclusionLifecycleMatrix(t *testing.T) {
 		assertExclusionCounts(t, conn, 1, 1, 0)
 	})
 
-	t.Run("общий бюджет истёк, Close ждёт дедлайн", func(t *testing.T) {
-		// t0 заведомо в прошлом и для fake-часов, и для реального
-		// context.WithDeadline: общий бюджет уже истёк, новый не создаётся.
-		t0 := time.Now().Add(-5 * time.Second)
-		clock := &testClock{at: t0}
+	t.Run("остаток исчерпан, Close получает истёкший контекст", func(t *testing.T) {
+		// Нулевой остаток — защитная граница: новый положительный бюджет не
+		// создаётся, но локальное закрытие всё равно вызывается с уже
+		// истёкшим контекстом.
 		conn := &fakeDedicatedConn{id: "A"}
-		guard := exclusionGuard(t, conn, clock.now)
+		guard := exclusionGuard(t, conn, fixedClock(time.Now()))
+		guard.inner.budget.remaining = 0
 
-		clock.at = t0.Add(cleanupBudgetTimeout + time.Second)
 		var (
 			closeDeadline time.Time
 			hasDeadline   bool
@@ -98,9 +97,8 @@ func TestExclusionLifecycleMatrix(t *testing.T) {
 		if elapsed := time.Since(started); elapsed > 2*time.Second {
 			t.Fatalf("Close ждал %s, ожидался истёкший дедлайн", elapsed)
 		}
-		if !hasDeadline || !closeDeadline.Equal(t0.Add(cleanupBudgetTimeout)) {
-			t.Fatalf("Close получил дедлайн %s (%v), ожидался исходный общий %s",
-				closeDeadline, hasDeadline, t0.Add(cleanupBudgetTimeout))
+		if !hasDeadline || !closeDeadline.Before(time.Now()) {
+			t.Fatalf("Close получил дедлайн %s (%v), ожидался истёкший", closeDeadline, hasDeadline)
 		}
 		if !errors.Is(closeCtxErr, context.DeadlineExceeded) {
 			t.Fatalf("Close context err=%v, ожидался истёкший бюджет", closeCtxErr)

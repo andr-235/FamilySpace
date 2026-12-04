@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -71,6 +72,170 @@ func TestGuardIntegrationExcludeOwnedConnection(t *testing.T) {
 		t.Fatalf("pool после замены: acquired=%d total=%d", stats.AcquiredConns(), stats.TotalConns())
 	}
 	t.Logf("postgres: pid=%d исключён, сессия завершена, замена pid=%d", pid, replacementPID)
+}
+
+// TestGuardIntegrationExhaustedBudgetClosesLocalTransport доказывает, что при
+// исчерпанном cleanup-бюджете новые unlock не отправляются, соединение
+// изымается из пула, а локальный сокет реально закрывается даже с уже
+// истёкшим контекстом Close. Немедленное серверное освобождение при сетевой
+// неопределённости не заявляется: сессия завершается по закрытому сокету.
+func TestGuardIntegrationExhaustedBudgetClosesLocalTransport(t *testing.T) {
+	dsn := integrationDSN(t)
+	dialer := &faultDialer{faults: []faultConfig{{}}}
+	pool := integrationPoolWithDialer(t, dsn, 1, dialer)
+	observer := observerConn(t, dsn)
+	keys := []int64{testKey(t), testKey(t)}
+
+	result := acquireForTest(t, pool, keys...)
+	if result.Outcome != AcquireAcquired || result.Guard == nil {
+		t.Fatalf("outcome=%v err=%v", result.Outcome, result.Err)
+	}
+	pid := guardPID(t, result.Guard)
+	raw := dialer.conn(t, 0)
+
+	// Защитная граница: остаток принудительно обнулён. Публичный путь с двумя
+	// ключами такого состояния не достигает, поведение всё равно определено.
+	result.Guard.inner.budget.remaining = 0
+
+	report := result.Guard.Release()
+	if report.OK || !report.BudgetExhausted || !report.Excluded {
+		t.Fatalf("Release=%+v, ожидалось исчерпание бюджета и исключение", report)
+	}
+	if report.Reason != ReasonAdvisoryCleanupBudgetExhausted {
+		t.Fatalf("Reason=%q", report.Reason)
+	}
+	if !errors.Is(report.Err(), ErrCleanupBudgetExhausted) {
+		t.Fatalf("Err()=%v, потерян ErrCleanupBudgetExhausted", report.Err())
+	}
+	if raw.closeCalls.Load() == 0 {
+		t.Fatal("net.Conn.Close не вызван: локальный транспорт не закрыт")
+	}
+	if err := raw.underlying().SetDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("локальный сокет не закрыт: SetDeadline err=%v, ожидалось net.ErrClosed", err)
+	}
+	if acquired := pool.Stat().AcquiredConns(); acquired != 0 {
+		t.Fatalf("pool acquired=%d после исчерпания бюджета", acquired)
+	}
+
+	waitSessionGone(t, observer, pid)
+	for _, key := range keys {
+		waitLockGoneForPID(t, observer, pid, key)
+	}
+	requireKeysAvailable(t, observer, keys)
+}
+
+// delayingUnlockConn задерживает возврат из Scan первого подтверждённого
+// unlock, моделируя фактическую задержку транспорта или планировщика. SQL,
+// production-константы и способ закрытия соединения не изменяются.
+type delayingUnlockConn struct {
+	dedicatedConn
+	delay      time.Duration
+	unlockSQLs atomic.Int32
+	delayOnce  sync.Once
+}
+
+func (c *delayingUnlockConn) queryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	row := c.dedicatedConn.queryRow(ctx, sql, args...)
+	if sql != unlockLockSQL {
+		return row
+	}
+	c.unlockSQLs.Add(1)
+	return delayingRow{Row: row, once: &c.delayOnce, delay: c.delay}
+}
+
+type delayingRow struct {
+	pgx.Row
+	once  *sync.Once
+	delay time.Duration
+}
+
+func (r delayingRow) Scan(dest ...any) error {
+	err := r.Row.Scan(dest...)
+	if err == nil {
+		r.once.Do(func() { time.Sleep(r.delay) })
+	}
+	return err
+}
+
+// TestGuardIntegrationTerminalDeadlineExpiryClosesLocalTransport доказывает
+// реальное истечение терминального дедлайна на production-транспорте: остаток
+// положителен, первый unlock подтверждён, задержка больше остатка приводит к
+// пропуску второго unlock, исключению соединения и фактическому закрытию
+// локального сокета. Немедленное серверное освобождение при сетевой
+// неопределённости не заявляется.
+func TestGuardIntegrationTerminalDeadlineExpiryClosesLocalTransport(t *testing.T) {
+	dsn := integrationDSN(t)
+	dialer := &faultDialer{faults: []faultConfig{{}}}
+	pool := integrationPoolWithDialer(t, dsn, 1, dialer)
+	observer := observerConn(t, dsn)
+	keys := []int64{testKey(t), testKey(t)}
+
+	result := acquireForTest(t, pool, keys...)
+	if result.Outcome != AcquireAcquired || result.Guard == nil {
+		t.Fatalf("outcome=%v err=%v", result.Outcome, result.Err)
+	}
+	pid := guardPID(t, result.Guard)
+	raw := dialer.conn(t, 0)
+
+	delayed := &delayingUnlockConn{
+		dedicatedConn: result.Guard.inner.conn,
+		delay:         1600 * time.Millisecond,
+	}
+	result.Guard.inner.conn = delayed
+	result.Guard.inner.budget.remaining = 1500 * time.Millisecond
+
+	report := result.Guard.Release()
+	if report.OK || !report.BudgetExhausted || !report.Excluded {
+		t.Fatalf("Release=%+v, ожидалось реальное исчерпание дедлайна", report)
+	}
+	if report.Reason != ReasonAdvisoryCleanupBudgetExhausted {
+		t.Fatalf("Reason=%q", report.Reason)
+	}
+	if !errors.Is(report.Err(), ErrCleanupBudgetExhausted) {
+		t.Fatalf("Err()=%v, потерян ErrCleanupBudgetExhausted", report.Err())
+	}
+	if got := delayed.unlockSQLs.Load(); got != 1 {
+		t.Fatalf("unlock SQL=%d, второй unlock после дедлайна запрещён", got)
+	}
+	if raw.closeCalls.Load() == 0 {
+		t.Fatal("net.Conn.Close не вызван: локальный транспорт не закрыт")
+	}
+	if err := raw.underlying().SetDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("локальный сокет не закрыт: SetDeadline err=%v, ожидалось net.ErrClosed", err)
+	}
+	if acquired := pool.Stat().AcquiredConns(); acquired != 0 {
+		t.Fatalf("pool acquired=%d после исчерпания дедлайна", acquired)
+	}
+
+	// K2: тот же пул должен выдать новое соединение, а не вернуть исключённое.
+	// Проверяются отличие PID, работоспособность нового соединения и отсутствие
+	// утечки после его возврата в пул.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("не удалось получить соединение из пула после исключения: %v", err)
+	}
+	replacementPID := backendPID(t, conn)
+	var one int
+	if err := conn.QueryRow(ctx, `SELECT 1`).Scan(&one); err != nil {
+		conn.Release()
+		t.Fatalf("новое соединение пула неработоспособно: %v", err)
+	}
+	conn.Release()
+	if replacementPID == pid {
+		t.Fatalf("пул повторно выдал исключённый pid=%d", pid)
+	}
+	if acquired := pool.Stat().AcquiredConns(); acquired != 0 {
+		t.Fatalf("pool acquired=%d после возврата нового соединения", acquired)
+	}
+	t.Logf("исключённый pid=%d, новое соединение pid=%d", pid, replacementPID)
+
+	waitSessionGone(t, observer, pid)
+	for _, key := range keys {
+		waitLockGoneForPID(t, observer, pid, key)
+	}
+	requireKeysAvailable(t, observer, keys)
 }
 
 type faultConfig struct {
