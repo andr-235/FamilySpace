@@ -576,10 +576,15 @@ func TestAuditRetentionAndPurgeDoNotDeadlock(t *testing.T) {
 		}
 	}
 
+	// Очистка аккаунтов и пространства делят advisory-ключи, поэтому занятость
+	// ключа штатно пропускает любой из двух проходов. Финальный цикл повторяет
+	// оба сервиса; проход аудита не повторяется, его отставание не мешает
+	// достижению purged.
 	for attempt := 0; attempt < 3; attempt++ {
 		if env.readSpaceDeletionByID(t, state.SpaceID).State == "purged" {
 			break
 		}
+		env.mustPurgeDueAccounts(t)
 		env.mustProcessDue(t)
 	}
 	if got := env.readSpaceDeletionByID(t, state.SpaceID).State; got != "purged" {

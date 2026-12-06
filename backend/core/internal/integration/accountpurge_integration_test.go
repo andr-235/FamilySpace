@@ -458,12 +458,14 @@ func TestAccountPurgeAndSpacePurgeDoNotDeadlock(t *testing.T) {
 		}
 	}
 
-	// Доводим очистку пространства до конца: проигравший проход пропускается
-	// до следующего тика.
+	// Доводим очистку до конца: оба сервиса делят advisory-ключи, поэтому
+	// занятость ключа штатно пропускает любой из двух проходов, а не только
+	// очистку пространства. Повторяем оба прохода до состояния purged.
 	for attempt := 0; attempt < 3; attempt++ {
 		if env.readSpaceDeletionByID(t, state.SpaceID).State == "purged" {
 			break
 		}
+		env.mustPurgeDueAccounts(t)
 		env.mustProcessDue(t)
 	}
 	if got := env.readSpaceDeletionByID(t, state.SpaceID).State; got != "purged" {
