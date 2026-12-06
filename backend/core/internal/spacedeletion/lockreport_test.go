@@ -27,11 +27,7 @@ func (f *fakeRelease) release() pgadvisory.ReleaseReport {
 }
 
 func serviceWithAcquire(result pgadvisory.AcquireResult, release lockRelease) *Service {
-	return &Service{
-		acquireGuard: func(context.Context) (pgadvisory.AcquireResult, lockRelease) {
-			return result, release
-		},
-	}
+	return newPassTestService(result, release, nil, 0)
 }
 
 func acquiredResult() pgadvisory.AcquireResult {

@@ -64,8 +64,9 @@ func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (int, err
 }
 
 // ProcessPass выполняет один проход и возвращает типизированный результат.
-// Trigger и Attempt фиксируются в результате; событийный планировщик,
-// повторы и Wake появятся в разделах 3–4.
+// Trigger и Attempt фиксируются в результате; повторы и событийный цикл
+// появятся в разделах 4 и 6. Переход внутри прохода не создаёт отдельный Wake:
+// тот же проход продолжает очистку.
 func (s *Service) ProcessPass(ctx context.Context) PassResult {
 	return s.processPass(ctx, TriggerTick, 0, nil)
 }
@@ -294,11 +295,25 @@ func (s *Service) checkDue(ctx context.Context, spaceID string) (res dueResult, 
 		return res, nil
 	}
 	defer func() {
+		// Страховка на всех путях ошибки. release идемпотентен и не
+		// отправляет SQL повторно, поэтому успешный явный вызов ниже не
+		// приводит к повторной разблокировке.
 		mergeDueCleanup(&res, lock.release())
 	}()
 
 	res.Transitioned, err = s.transitionSpace(ctx, spaceID)
-	return res, err
+	if err != nil {
+		return res, err
+	}
+
+	// Блокировки освобождаются до сигнала: разбуженный проход не должен
+	// получить PurgeLockKey, занятый завершившимся HTTP-запросом. Условие —
+	// подтверждённое освобождение без ошибки Close и исчерпания бюджета (§6.6).
+	mergeDueCleanup(&res, lock.release())
+	if res.Transitioned && !res.CleanupFailed {
+		s.signalPurgeNeeded()
+	}
+	return res, nil
 }
 
 // compatibleCheckDue сохраняет прежнюю сигнатуру CheckDue. При подтверждённом

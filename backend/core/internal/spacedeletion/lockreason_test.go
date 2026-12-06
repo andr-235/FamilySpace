@@ -24,6 +24,7 @@ func countedServiceWithAcquire(result pgadvisory.AcquireResult,
 			calls++
 			return result, release
 		},
+		wake: make(chan struct{}, 1),
 	}
 	return service, &calls
 }

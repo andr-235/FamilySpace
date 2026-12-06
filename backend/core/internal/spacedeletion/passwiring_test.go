@@ -41,6 +41,10 @@ func newPassTestService(result pgadvisory.AcquireResult, release lockRelease,
 		passSteps: steps,
 		options:   options,
 		now:       time.Now,
+		// Тестовый экземпляр должен иметь тот же канал пробуждения, что и
+		// production-конструктор: иначе проверка отправки сигнала была бы
+		// ложной (запись в nil-канал молча отбрасывается).
+		wake: make(chan struct{}, 1),
 	}
 }
 
