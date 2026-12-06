@@ -8,6 +8,7 @@ on:
       - 'deploy/**'
       - 'tools/**'
       - 'web/**'
+      - 'openspec/**'
       - 'compose.yaml'
       - '.dockerignore'
       - '.env.example'
@@ -19,6 +20,7 @@ on:
       - 'deploy/**'
       - 'tools/**'
       - 'web/**'
+      - 'openspec/**'
       - 'compose.yaml'
       - '.dockerignore'
       - '.env.example'
@@ -32,46 +34,118 @@ concurrency:
   group: heavy-checks-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GO_IMAGE: golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d
+  NODE_IMAGE: node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  integration:
-    name: Go integration + race + gateway smoke
+  compose:
+    name: Compose configuration
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    env:
-      COMPOSE_PROJECT_NAME: familyspace-ci-${{ github.run_id }}-${{ github.run_attempt }}
-    defaults:
-      run:
-        shell: bash
+    timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: docker compose --env-file .env.example --profile test config --quiet
+
+  go:
+    name: Go checks / ${{ matrix.module }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: backend/core
+            test_flags: ''
+          - module: backend/chat
+            test_flags: ''
+          - module: tools
+            test_flags: '-race'
+    env:
+      MODULE: ${{ matrix.module }}
+      TEST_FLAGS: ${{ matrix.test_flags }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Vet and unit tests
+        run: |
+          docker run --rm --mount "type=bind,source=$PWD/$MODULE,target=/src,readonly" \
+            --workdir /src --env CGO_ENABLED=1 --env GOFLAGS=-mod=readonly --env TEST_FLAGS "$GO_IMAGE" \
+            sh -ec 'go vet ./...; if [ "$TEST_FLAGS" = "-race" ]; then set -- -race; fi; go test "$@" -count=1 -timeout=8m ./...'
+
+  web:
+    name: Web checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Typecheck, lint and tests
+        run: |
+          docker run --rm --env CI=1 --env COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+            --mount "type=bind,source=$PWD/web,target=/src,readonly" --workdir /app "$NODE_IMAGE" \
+            sh -ec 'cp -a /src/. /app; corepack pnpm install --frozen-lockfile --strict-peer-dependencies; corepack pnpm typecheck; corepack pnpm lint; corepack pnpm test'
+
+  openspec:
+    name: OpenSpec validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Validate specs and changes
+        run: |
+          docker run --rm --env CI=1 --env DO_NOT_TRACK=1 \
+            --mount "type=bind,source=$PWD/openspec,target=/src/openspec,readonly" --workdir /src "$NODE_IMAGE" \
+            npx --yes --package '@fission-ai/openspec@1.16.0' openspec validate --all --strict --no-interactive
+
+  docker_tests:
+    name: Docker checks / ${{ matrix.suite }}
+    needs: compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, chat, gateway]
+    env:
+      COMPOSE_PROJECT_NAME: familyspace-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - name: Validate Compose config
-        run: docker compose --env-file .env.example --profile test config --quiet
-
-      - name: Start isolated stack
-        run: docker compose --env-file .env.example up --build --wait --wait-timeout 300 gateway
-
       - name: Core tests (PostgreSQL and SeaweedFS)
+        if: matrix.suite == 'core'
         run: |
-          docker compose --env-file .env.example run --rm --no-deps -T -e CGO_ENABLED=1 core-integration-test \
+          docker compose --env-file .env.example run --build --rm -T -e CGO_ENABLED=1 core-integration-test \
             go test -race -tags=integration -count=1 -timeout=12m ./...
 
+      - name: Start Core and Chat
+        if: matrix.suite == 'chat'
+        run: docker compose --env-file .env.example up --build --wait --wait-timeout 300 core-api chat
+
       - name: Chat tests (PostgreSQL and Core API)
+        if: matrix.suite == 'chat'
         run: |
           docker compose --env-file .env.example run --rm --no-deps -T -e CGO_ENABLED=1 chat-integration-test \
             go test -race -tags=integration -count=1 -timeout=8m ./...
 
-      - name: Tools race tests
-        run: |
-          go_image="$(docker compose --env-file .env.example --profile test config --format json | jq -er '.services["core-integration-test"].image')"
-          docker run --rm --mount "type=bind,source=$PWD/tools,target=/src,readonly" \
-            --workdir /src --env CGO_ENABLED=1 --env GOFLAGS=-mod=readonly "$go_image" \
-            go test -race -count=1 -timeout=5m ./...
+      - name: Start the gateway stack
+        if: matrix.suite == 'gateway'
+        run: docker compose --env-file .env.example up --build --wait --wait-timeout 300 gateway
 
       - name: Gateway smoke
+        if: matrix.suite == 'gateway'
         run: docker compose --env-file .env.example run --build --rm --no-deps -T smoke
 
       - name: Show Compose status on failure
@@ -81,3 +155,27 @@ jobs:
       - name: Remove the isolated stack
         if: always()
         run: docker compose --env-file .env.example --profile test down --volumes --remove-orphans
+
+  result:
+    name: CI result
+    needs: [compose, go, web, openspec, docker_tests]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      COMPOSE_RESULT: ${{ needs.compose.result }}
+      GO_RESULT: ${{ needs.go.result }}
+      WEB_RESULT: ${{ needs.web.result }}
+      OPENSPEC_RESULT: ${{ needs.openspec.result }}
+      DOCKER_RESULT: ${{ needs.docker_tests.result }}
+    steps:
+      - name: Summarize and require every check
+        run: |
+          {
+            echo '| Check | Result |'
+            echo '| --- | --- |'
+            printf '| %s | %s |\n' Compose "$COMPOSE_RESULT" Go "$GO_RESULT" Web "$WEB_RESULT" OpenSpec "$OPENSPEC_RESULT" Docker "$DOCKER_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for result in "$COMPOSE_RESULT" "$GO_RESULT" "$WEB_RESULT" "$OPENSPEC_RESULT" "$DOCKER_RESULT"; do
+            test "$result" = success || exit 1
+          done
