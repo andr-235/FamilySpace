@@ -1,0 +1,247 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "permissions": [
+    {
+      "action": "shell",
+      "resource": "*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "git status --short --branch",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git status --porcelain=v1",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git diff",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git diff --stat",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git diff --check",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git diff --cached",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git diff --cached --stat",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git diff --cached --check",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git log --oneline -5",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git rev-parse HEAD",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git rev-parse origin/main",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git rev-list --left-right --count HEAD...origin/main",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git branch --show-current",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "openspec --version",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "openspec list",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "openspec list --json",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "openspec list --specs",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "openspec store list --json",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "openspec status --change *",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "openspec instructions *",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "openspec validate *",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "go version",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "go build ./...",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "go vet ./...",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "go test ./...",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "docker compose --env-file .env.example --profile test config --quiet",
+      "effect": "allow"
+    },
+    {
+      "effect": "ask",
+      "resource": "openspec/changes/*/tasks.md",
+      "action": "edit"
+    }
+  ],
+  "policies": [
+    {
+      "action": "tool.use",
+      "resource": "edit:opencode.json",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "edit:opencode.jsonc",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "edit:AGENTS.md",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "edit:.opencode/commands/opsx-*.md",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "edit:.opencode/skills/openspec-*/SKILL.md",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:openspec init *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:openspec update *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:git add .",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:git add -A *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:git add --all *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:powershell *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:powershell.exe *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:pwsh *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:pwsh.exe *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:cmd *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:cmd.exe *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:bash *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:bash.exe *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:sh *",
+      "effect": "deny"
+    },
+    {
+      "action": "tool.use",
+      "resource": "shell:sh.exe *",
+      "effect": "deny"
+    }
+  ]
+}
