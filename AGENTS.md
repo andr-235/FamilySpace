@@ -72,18 +72,18 @@
 
 ## 10. Проверки
 
-Команды берутся из `README.md` и активного change, а не придумываются. Ожидаемый минимум после реализации bootstrap (точные команды фиксируются в README):
+Команды берутся из `README.md` и активного change. Локально по умолчанию запускай только быстрые проверки затронутой части: Go unit и vet без тега integration, проверки frontend без Docker, валидацию OpenSpec и формата Compose.
 
 ```powershell
-docker compose config
-go test ./... ; go vet ./...            # в backend/core, backend/chat, tools
-pnpm typecheck ; pnpm lint ; pnpm test  # в web
-docker compose run --rm core-api go test -tags=integration ./...
-go run ./tools/cmd/smoke
+go test ./... ; go vet ./...            # в затронутом Go-модуле
+pnpm typecheck ; pnpm lint ; pnpm test  # в web при изменениях frontend
 openspec validate --all --strict
+docker compose --env-file .env.example --profile test config --quiet
 ```
 
-Набор зависит от затронутой границы: для документации достаточно `openspec validate`, проверки фактов и ссылок. Для схемы данных — интеграционные тесты и проверка миграций. Для UI — состояния экрана и smoke.
+- Полные интеграционные тесты Core/Chat с PostgreSQL и SeaweedFS, `go test -race` и smoke через gateway запускаются в GitHub Actions (`.github/workflows/heavy-checks.yml`). По умолчанию не запускай их локально и не поднимай Docker ради них; целевой локальный прогон допустим по явной просьбе для диагностики.
+- Полный E2E/acceptance отдельно от этого workflow: выполняй по отдельному согласованию, если этого требует change. Перенос в CI не снимает требований активного change.
+- Если CI на текущем наборе изменений ещё не прошёл, укажи «ожидается CI», а не PASS. Не используй зелёный результат старого коммита и не закрывай задачи с требуемыми проверками до результата. Не делай commit или push ради запуска CI без прямого указания.
 
 ## 11. Правдивость результатов
 
@@ -140,7 +140,7 @@ OpenSpec proposal → design → specs → tasks
         ↓
 реализация
         ↓
-проверки: unit → интеграционные → smoke → openspec validate
+быстрые локальные проверки; интеграционные, race и smoke — в CI
         ↓
 отчёт и независимый разбор diff
 ```

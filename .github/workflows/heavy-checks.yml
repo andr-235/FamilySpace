@@ -1,0 +1,83 @@
+name: Heavy checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - 'deploy/**'
+      - 'tools/**'
+      - 'web/**'
+      - 'compose.yaml'
+      - '.dockerignore'
+      - '.env.example'
+      - '.github/workflows/heavy-checks.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - 'deploy/**'
+      - 'tools/**'
+      - 'web/**'
+      - 'compose.yaml'
+      - '.dockerignore'
+      - '.env.example'
+      - '.github/workflows/heavy-checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heavy-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    name: Go integration + race + gateway smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      COMPOSE_PROJECT_NAME: familyspace-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Validate Compose config
+        run: docker compose --env-file .env.example --profile test config --quiet
+
+      - name: Start isolated stack
+        run: docker compose --env-file .env.example up --build --wait --wait-timeout 300 gateway
+
+      - name: Core tests (PostgreSQL and SeaweedFS)
+        run: |
+          docker compose --env-file .env.example run --rm --no-deps -T -e CGO_ENABLED=1 core-integration-test \
+            go test -race -tags=integration -count=1 -timeout=12m ./...
+
+      - name: Chat tests (PostgreSQL and Core API)
+        run: |
+          docker compose --env-file .env.example run --rm --no-deps -T -e CGO_ENABLED=1 chat-integration-test \
+            go test -race -tags=integration -count=1 -timeout=8m ./...
+
+      - name: Tools race tests
+        run: |
+          go_image="$(docker compose --env-file .env.example --profile test config --format json | jq -er '.services["core-integration-test"].image')"
+          docker run --rm --mount "type=bind,source=$PWD/tools,target=/src,readonly" \
+            --workdir /src --env CGO_ENABLED=1 --env GOFLAGS=-mod=readonly "$go_image" \
+            go test -race -count=1 -timeout=5m ./...
+
+      - name: Gateway smoke
+        run: docker compose --env-file .env.example run --build --rm --no-deps -T smoke
+
+      - name: Show Compose status on failure
+        if: failure()
+        run: docker compose --env-file .env.example --profile test ps --all
+
+      - name: Remove the isolated stack
+        if: always()
+        run: docker compose --env-file .env.example --profile test down --volumes --remove-orphans
