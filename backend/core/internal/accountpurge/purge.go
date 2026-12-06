@@ -26,8 +26,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/andr-235/familyspace/core/internal/export"
-	"github.com/andr-235/familyspace/core/internal/spacedeletion"
 	"github.com/andr-235/familyspace/core/internal/storage"
 )
 
@@ -46,9 +44,6 @@ const (
 	DefaultBatchSize = 50
 	// DefaultObjectPrefix — приватный префикс артефактов экспорта.
 	DefaultObjectPrefix = "exports/"
-
-	// unlockTimeout ограничивает снятие advisory-блокировок при завершении.
-	unlockTimeout = 5 * time.Second
 )
 
 var (
@@ -114,6 +109,20 @@ type Service struct {
 	objects ObjectStore
 	now     func() time.Time
 	options Options
+
+	// acquireGuard и steps — тестовые точки подстановки. В production они
+	// равны nil, поэтому используются pgadvisory.Acquire и реальные запросы;
+	// подстановка позволяет проверить фактический путь ProcessDue без второго
+	// механизма управления блокировками.
+	acquireGuard guardAcquire
+	steps        *passSteps
+}
+
+// passSteps — внутренняя тестовая граница шагов прохода. В production nil,
+// поэтому используются реальные dueAccountIDs и purgeAccount.
+type passSteps struct {
+	due   func(context.Context) ([]string, error)
+	purge func(context.Context, string) (bool, error)
 }
 
 // New создаёт сервис с системными часами.
@@ -169,36 +178,50 @@ func (s *Service) Run(ctx context.Context, logger *slog.Logger) {
 // блокировки проход пропускается.
 //
 // Сбой одного аккаунта не прерывает остальные: ошибки собираются, очистка
-// следующего аккаунта продолжается.
-func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (int, error) {
-	if s.pool == nil || s.objects == nil {
+// следующего аккаунта продолжается. Результат терминального освобождения
+// блокировок не теряется: если основная работа завершилась успешно, а cleanup
+// неуспешен, возвращается безопасная ошибка; если основная работа уже
+// завершилась ошибкой, обе причины сохраняются через errors.Join, а число
+// очищенных аккаунтов не обнуляется.
+func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (purged int, err error) {
+	if !s.passReady() {
 		return 0, ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.options.PassTimeout)
 	defer cancel()
 
-	release, acquired, err := s.lockPass(ctx)
-	if err != nil {
-		return 0, err
+	lock := s.lockPass(ctx)
+	if lock.err != nil {
+		return 0, lock.err
 	}
-	if !acquired {
+	if !lock.acquired {
 		return 0, nil
 	}
-	defer release()
+	defer func() {
+		// Освобождение выполняется на собственном контексте Guard и не
+		// прерывается отменой родителя. Отчёт обрабатывается явно: defer не
+		// должен скрывать ошибку cleanup.
+		if cleanupErr := lock.release().cleanupError(); cleanupErr != nil {
+			if err == nil {
+				err = cleanupErr
+			} else {
+				err = errors.Join(err, cleanupErr)
+			}
+		}
+	}()
 
 	dueIDs, err := s.dueAccountIDs(ctx)
 	if err != nil {
 		return 0, err
 	}
 
-	purged := 0
-	var firstErr error
+	purged = 0
 	for _, accountID := range dueIDs {
-		removed, err := s.purgeAccount(ctx, accountID)
-		if err != nil {
-			logWarn(logger, "очистка аккаунта не завершена", err)
-			if firstErr == nil {
-				firstErr = err
+		removed, purgeErr := s.purgeAccount(ctx, accountID)
+		if purgeErr != nil {
+			logWarn(logger, "очистка аккаунта не завершена", purgeErr)
+			if err == nil {
+				err = purgeErr
 			}
 			continue
 		}
@@ -209,67 +232,38 @@ func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (int, err
 			}
 		}
 	}
-	return purged, firstErr
+	return purged, err
 }
 
-// lockPass берёт общую с очисткой пространства advisory-блокировку прохода и
-// блокировку сверки экспорта на выделенном соединении. acquired == false
-// означает, что проход уже идёт: вызывающая сторона пропускает работу.
-//
-// Один и тот же ключ очистки для аккаунта и пространства выбран намеренно:
-// транзакционная очистка пространства удаляет членства и аккаунты в порядке,
-// обратном порядку очистки аккаунта, поэтому два независимых прохода могли бы
-// образовать взаимоблокировку. Последовательный доступ исключает её без
-// дополнительной иерархии блокировок.
-func (s *Service) lockPass(ctx context.Context) (release func(), acquired bool, err error) {
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return nil, false, unavailable(err)
+// lockPass берёт общие с очисткой пространства advisory-блокировки через
+// принятый pgadvisory.Guard. Guard единолично владеет выделенным соединением и
+// освобождает ключи в обратном порядке. acquired == false без ошибки означает
+// доказанную занятость ключа: проход пропускается, как и прежде.
+func (s *Service) lockPass(ctx context.Context) lockCapture {
+	acquire := s.acquireGuard
+	if acquire == nil {
+		acquire = s.acquireGuardDefault
 	}
-
-	var purgeLocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, spacedeletion.PurgeLockKey).
-		Scan(&purgeLocked); err != nil {
-		conn.Release()
-		return nil, false, unavailable(err)
-	}
-	if !purgeLocked {
-		conn.Release()
-		return nil, false, nil
-	}
-
-	// Та же блокировка, что у создания и сверки экспорта: удаление артефакта
-	// не пересекается с незавершённой загрузкой.
-	var exportLocked bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, export.ReconcileLockKey).
-		Scan(&exportLocked); err != nil {
-		unlockAdvisory(conn, spacedeletion.PurgeLockKey)
-		conn.Release()
-		return nil, false, unavailable(err)
-	}
-	if !exportLocked {
-		unlockAdvisory(conn, spacedeletion.PurgeLockKey)
-		conn.Release()
-		return nil, false, nil
-	}
-
-	return func() {
-		unlockAdvisory(conn, export.ReconcileLockKey)
-		unlockAdvisory(conn, spacedeletion.PurgeLockKey)
-		conn.Release()
-	}, true, nil
+	result, release := acquire(ctx)
+	return adaptAcquireResult(result, release)
 }
 
-func unlockAdvisory(conn *pgxpool.Conn, key int64) {
-	unlockCtx, cancel := context.WithTimeout(context.Background(), unlockTimeout)
-	defer cancel()
-	_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, key)
+// passReady сообщает, что у сервиса есть всё для прохода: реальные PostgreSQL
+// и S3 либо полный набор тестовых подстановок (шаги и источник захвата).
+func (s *Service) passReady() bool {
+	if s.steps != nil && s.acquireGuard != nil {
+		return true
+	}
+	return s.pool != nil && s.objects != nil
 }
 
 // dueAccountIDs выбирает аккаунты, срок очистки которых наступил. Время
 // передаётся параметром из часов сервиса: тестовое время управляемо, а
 // системные часы и время PostgreSQL не меняются.
 func (s *Service) dueAccountIDs(ctx context.Context) ([]string, error) {
+	if s.steps != nil && s.steps.due != nil {
+		return s.steps.due(ctx)
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id::text
 		FROM accounts
@@ -305,6 +299,9 @@ func (s *Service) dueAccountIDs(ctx context.Context) ([]string, error) {
 // строках до COMMIT, поэтому сбой между шагами не теряет ключи и повтор
 // продолжает очистку.
 func (s *Service) purgeAccount(ctx context.Context, accountID string) (bool, error) {
+	if s.steps != nil && s.steps.purge != nil {
+		return s.steps.purge(ctx, accountID)
+	}
 	// Активное членство означает нарушенный инвариант. Проверка выполняется до
 	// первого удаления объекта S3, чтобы ошибочное состояние данных не
 	// уничтожило артефакты действующего аккаунта; транзакция повторяет
