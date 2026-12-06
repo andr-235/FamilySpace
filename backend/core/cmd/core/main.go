@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
 	"syscall"
 	"time"
 
@@ -99,13 +98,13 @@ func runServe() int {
 		logger.Error("подключение к базе не настроено", "error", err.Error())
 		return 1
 	}
-	defer db.Close()
 
 	// Клиент хранилища тоже создаётся без сетевого вызова: недоступный бакет
 	// переводит готовность в 503, а не завершает процесс.
 	storageClient, err := storage.New(storageCfg)
 	if err != nil {
 		logger.Error("клиент хранилища не создан", "error", err.Error())
+		db.Close()
 		return 1
 	}
 
@@ -132,6 +131,7 @@ func runServe() int {
 	csrfIssuer, err := csrf.NewIssuer()
 	if err != nil {
 		logger.Error("csrf-издатель не создан", "error", err.Error())
+		db.Close()
 		return 1
 	}
 
@@ -196,28 +196,32 @@ func runServe() int {
 		},
 	})
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	// stopSignal фиксирует момент SIGINT/SIGTERM до отмены контекста: от него
+	// отсчитывается общий дедлайн остановки, а не от возврата HTTP-сервера.
+	stop := newStopSignal(context.Background(), time.Now, os.Interrupt, syscall.SIGTERM)
+	defer stop.stop()
+	ctx := stop.ctx
 
-	go runSessionCleanup(ctx, sessions, logger)
-	go runExportMaintenance(ctx, exportService, logger)
+	work := newBackgroundWork()
+	work.goRun(func() { runSessionCleanup(ctx, sessions, logger) })
+	work.goRun(func() { runExportMaintenance(ctx, exportService, logger) })
 	// Планировщик очистки пространств запускается сразу: незавершённая
 	// очистка после перезапуска продолжается без ожидания тика.
-	go deletionService.Run(ctx, logger)
+	work.goRun(func() { deletionService.Run(ctx, logger) })
 	// Очистка аккаунта по сроку 720 часов не зависит от состояния
 	// пространства и тоже продолжается после перезапуска с первого прохода.
-	go accountPurgeService.Run(ctx, logger)
+	work.goRun(func() { accountPurgeService.Run(ctx, logger) })
 	// Срок хранения аудита — 90 суток; просроченные события удаляются сразу
 	// после старта и далее периодически.
-	go auditRetentionService.Run(ctx, logger)
+	work.goRun(func() { auditRetentionService.Run(ctx, logger) })
 
-	if err := server.New(listenAddr, handler, logger, shutdownTimeout).Run(ctx); err != nil {
-		logger.Error("HTTP-сервер завершился с ошибкой", "error", err.Error())
-		return 1
-	}
+	serveErr := server.New(listenAddr, handler, logger, shutdownTimeout).Run(ctx)
+	// Сервер может вернуться до сигнала (например, при ошибке запуска): начало
+	// остановки берётся до отмены, а сама отмена прекращает фоновые циклы.
+	stoppedAt := stop.start()
+	stop.stop()
 
-	logger.Info("сервис остановлен", "service", serviceName)
-	return 0
+	return finishServe(serveErr, work, db, stoppedAt, defaultStopBudget(), time.Now, logger)
 }
 
 // runSessionCleanup удаляет истёкшие и давно отозванные строки сессий.
@@ -239,17 +243,7 @@ func runSessionCleanup(ctx context.Context, sessions *session.Service, logger *s
 		}
 	}
 
-	cleanup()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			cleanup()
-		}
-	}
+	runEvery(ctx, interval, cleanup)
 }
 
 // runExportMaintenance сверяет приватный префикс exports/ с PostgreSQL и
@@ -280,17 +274,7 @@ func runExportMaintenance(ctx context.Context, service *export.Service, logger *
 		}
 	}
 
-	maintenance()
-	ticker := time.NewTicker(export.MaintenanceInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			maintenance()
-		}
-	}
+	runEvery(ctx, export.MaintenanceInterval, maintenance)
 }
 
 // loadServeConfig читает конфигурацию подкоманды serve: базу и хранилище.

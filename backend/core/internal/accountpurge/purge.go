@@ -147,7 +147,8 @@ func (s *Service) Now() time.Time {
 }
 
 // Run запускает планировщик: первый проход выполняется сразу при старте (это
-// продолжает очистку после перезапуска), далее — каждые Interval.
+// продолжает очистку после перезапуска), далее — каждые Interval. После
+// отмены родительского контекста новый проход не начинается.
 func (s *Service) Run(ctx context.Context, logger *slog.Logger) {
 	pass := func() {
 		purged, err := s.ProcessDue(ctx, logger)
@@ -160,6 +161,9 @@ func (s *Service) Run(ctx context.Context, logger *slog.Logger) {
 		}
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	pass()
 	ticker := time.NewTicker(s.options.Interval)
 	defer ticker.Stop()
@@ -168,6 +172,9 @@ func (s *Service) Run(ctx context.Context, logger *slog.Logger) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
 			pass()
 		}
 	}

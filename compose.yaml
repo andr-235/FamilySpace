@@ -87,8 +87,10 @@ services:
       # хранилище, а не отсутствующий бакет.
       storage-init:
         condition: service_completed_successfully
-    # http.Server.Shutdown ограничен 10 с, поэтому grace period больше него.
-    stop_grace_period: 15s
+    # Внутренний предел остановки — 15 с: HTTP Shutdown 10 с, bounded wait 4 с,
+    # закрытие пула 1 с. stop_grace_period 20 с оставляет 5 с резерва, чтобы
+    # Docker не отправил SIGKILL раньше завершения процесса (ADR 0019).
+    stop_grace_period: 20s
     healthcheck:
       # В distroless нет curl: проверку выполняет сам бинарник.
       # timeout больше requestTimeout healthcheck (8 с) и суммы проверок

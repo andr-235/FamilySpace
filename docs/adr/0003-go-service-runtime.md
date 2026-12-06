@@ -25,7 +25,7 @@ Core API и Chat — отдельные Go-сервисы с одинаковы�
 - Служебная поверхность: `/healthz` (живость, без зависимостей), `/readyz` (готовность, минимальное тело), `/v1/info` (имя, версия, коммит), `/v1/status` (сводка, 200/503). `/readyz` и `/v1/status` используют один набор проверок, `/v1/status` отдаёт только безопасные статусы и не раскрывает внутренних ошибок.
 - Runtime-образ — `gcr.io/distroless/static-debian12:nonroot`, процесс получает SIGTERM как PID 1. Healthcheck выполняет сам бинарник подкомандой `healthcheck --url http://127.0.0.1:8080/readyz`, потому что в distroless нет curl/wget.
 - Подкоманды бинарника: `serve`, `migrate`, `healthcheck`. Версия и коммит передаются через `-ldflags -X main.version=... -X main.commit=...` из build args Compose.
-- Завершение: `http.Server.Shutdown` с таймаутом 10 с при `stop_grace_period: 15s`, поэтому Docker не убивает процесс до завершения активных запросов.
+- Завершение: `http.Server.Shutdown` с таймаутом 10 с при `stop_grace_period: 15s`, поэтому Docker не убивает процесс до завершения активных запросов. Для Core API с 2026-12-06 действует `stop_grace_period` 20 с и внутренний предел 15 с по ADR 0019; Chat сохраняет 15 с.
 
 ## Последствия
 

@@ -94,7 +94,8 @@ func NewWithOptions(pool *pgxpool.Pool, now func() time.Time, options Options) *
 }
 
 // Run запускает очистку сразу при старте (продолжение после перезапуска) и
-// далее с заданным интервалом до отмены контекста.
+// далее с заданным интервалом до отмены контекста. После отмены новый проход не
+// начинается.
 func (s *Service) Run(ctx context.Context, logger *slog.Logger) {
 	purge := func() {
 		removed, err := s.ProcessDue(ctx, logger)
@@ -107,16 +108,29 @@ func (s *Service) Run(ctx context.Context, logger *slog.Logger) {
 		}
 	}
 
-	purge()
+	runEvery(ctx, s.options.Interval, purge)
+}
 
-	ticker := time.NewTicker(s.options.Interval)
+// runEvery выполняет проход сразу и далее по интервалу. Проверка перед
+// проходом не даёт начать новую работу после отмены, даже если тик выбран
+// одновременно с завершением контекста.
+func runEvery(ctx context.Context, interval time.Duration, pass func()) {
+	if ctx.Err() != nil {
+		return
+	}
+	pass()
+
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			purge()
+			if ctx.Err() != nil {
+				return
+			}
+			pass()
 		}
 	}
 }

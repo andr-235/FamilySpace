@@ -807,6 +807,50 @@ func TestGuardIntegrationRepeatedExclusionDoesNotLeak(t *testing.T) {
 	}
 }
 
+// TestGuardIntegrationConnectionLossExcludesOwnedConnection проверяет
+// сценарий §13.2.1 №19 на реальном PostgreSQL: потеря сессии не оставляет
+// ключей, соединение исключается из пула, повторный захват доступен.
+func TestGuardIntegrationConnectionLossExcludesOwnedConnection(t *testing.T) {
+	dsn := integrationDSN(t)
+	pool := integrationPool(t, dsn, 1)
+	observer := observerConn(t, dsn)
+
+	key := testKey(t)
+	result := acquireForTest(t, pool, key)
+	if result.Outcome != AcquireAcquired || result.Guard == nil {
+		t.Fatalf("outcome=%v err=%v, ожидался успешный захват", result.Outcome, result.Err)
+	}
+	pid := guardPID(t, result.Guard)
+	requireLockOnPID(t, observer, pid, key)
+
+	var terminated bool
+	if err := observer.QueryRow(context.Background(),
+		`SELECT pg_terminate_backend($1)`, pid).Scan(&terminated); err != nil {
+		t.Fatalf("не удалось завершить сессию Guard: %v", err)
+	}
+	if !terminated {
+		t.Fatal("pg_terminate_backend не завершил сессию Guard")
+	}
+	waitSessionGone(t, observer, pid)
+
+	report := result.Guard.Release()
+	if report.OK || !report.Excluded {
+		t.Fatalf("Release после потери соединения: %+v, ожидался безопасный отказ с исключением", report)
+	}
+	requireKeysAvailable(t, observer, []int64{key})
+	if acquired := pool.Stat().AcquiredConns(); acquired != 0 {
+		t.Fatalf("пул удерживает %d соединений после исключения", acquired)
+	}
+
+	retry := acquireForTest(t, pool, key)
+	if retry.Outcome != AcquireAcquired || retry.Guard == nil {
+		t.Fatalf("повторный захват после потери: outcome=%v err=%v", retry.Outcome, retry.Err)
+	}
+	if report := retry.Guard.Release(); !report.OK {
+		t.Fatalf("повторный Release: %+v", report)
+	}
+}
+
 func TestGuardIntegrationErrorsAreReturned(t *testing.T) {
 	dsn := integrationDSN(t)
 	pool := integrationPool(t, dsn, 1)

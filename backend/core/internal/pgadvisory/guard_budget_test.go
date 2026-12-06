@@ -337,6 +337,31 @@ func TestPartialCleanupFailureIsFailedNotBusy(t *testing.T) {
 	}
 }
 
+// TestPartialCleanupFailureAfterPreExclusionIsFailedNotBusy проверяет строку
+// 11 матрицы §9.3.8.9: остаток на первой попытке не маскирует ошибку cleanup
+// второй попытки под безопасный AcquireBusy.
+func TestPartialCleanupFailureAfterPreExclusionIsFailedNotBusy(t *testing.T) {
+	first := &fakeDedicatedConn{id: "A", residualCount: 1}
+	second := &fakeDedicatedConn{
+		id:           "B",
+		acquisitions: []fakeResult{{value: true}, {value: false}},
+		unlocks:      []fakeResult{{value: false}},
+	}
+	connector := &fakeConnector{conns: []*fakeDedicatedConn{first, second}}
+
+	result := acquireWith(context.Background(), connector, []int64{10, 20}, fixedClock(time.Now()))
+	if result.Outcome != AcquireFailed || !result.Busy {
+		t.Fatalf("result=%+v, ожидался AcquireFailed с сохранённым Busy", result)
+	}
+	if result.Release == nil || result.Release.OK || !result.Release.UnlockFalse {
+		t.Fatalf("Release=%+v", result.Release)
+	}
+	if !result.Release.Excluded || second.hijackCalls != 1 || second.closeCalls != 1 || second.releaseCalls != 0 {
+		t.Fatalf("hijack=%d close=%d release=%d report=%+v",
+			second.hijackCalls, second.closeCalls, second.releaseCalls, result.Release)
+	}
+}
+
 // TestPartialReleaseWithExhaustedBudgetSkipsUnlock проверяет защитную границу
 // нулевого остатка для частичного освобождения.
 func TestPartialReleaseWithExhaustedBudgetSkipsUnlock(t *testing.T) {
