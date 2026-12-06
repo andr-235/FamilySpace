@@ -1,12 +1,11 @@
 // Package pgadvisory управляет выделенным соединением PostgreSQL и
-// упорядоченным набором session-level advisory-блокировок.
-//
-// Пакет не знает смысла ключей и не импортирует доменные пакеты. Guard
-// единолично владеет соединением от получения из пула до терминального
-// состояния, захватывает переданные ключи в заданном порядке, освобождает их
-// в обратном порядке и проверяет ошибку и boolean каждого pg_advisory_unlock.
-// Подключение к spacedeletion/accountpurge и событийный планировщик относятся
-// к следующим задачам раздела 2.
+// упорядоченным набором session-level advisory-блокировок. Пакет не знает
+// смысла ключей и не импортирует доменные пакеты. Guard единолично владеет
+// соединением от получения из пула до терминального состояния, захватывает
+// переданные ключи в заданном порядке, освобождает их в обратном порядке и
+// проверяет ошибку и boolean каждого pg_advisory_unlock. Guard подключён
+// только к spacedeletion (задача 2.6 не принята); accountpurge и событийный
+// планировщик относятся к следующим задачам.
 package pgadvisory
 
 import (
@@ -274,6 +273,11 @@ func acquireWith(ctx context.Context, source connector, keys []int64, now func()
 			result.CloseReports = append(result.CloseReports, excludeConn(conn, &budget, now))
 			result.BudgetExhausted = budget.remaining <= 0
 			result.Err = checkErr
+			// Ошибка проверки остатков относится к утверждённой безопасной
+			// категории advisory_acquire_unknown. Структурный признак
+			// отличает её от отмены родителя до проверки, когда Reason
+			// остаётся пустым, и не зависит от состояния контекста.
+			result.Reason = ReasonAdvisoryAcquireUnknown
 			return result
 		}
 

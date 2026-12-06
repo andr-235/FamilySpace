@@ -238,6 +238,9 @@ type dueResult struct {
 	Reason        string
 	CleanupFailed bool
 	CleanupReason string
+	// CleanupErr сохраняет типизированную cleanup-причину на внутреннем
+	// уровне. Публичный CheckDue по-прежнему возвращает ErrUnavailable.
+	CleanupErr error
 }
 
 // CheckDue — проверка срока при запросе: если пространство ещё в
@@ -261,12 +264,15 @@ func (s *Service) checkDue(ctx context.Context, spaceID string) (res dueResult, 
 		return res, ErrNotOwner
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, dueCheckTimeout)
+	// parent сохраняет исходный контекст вызывающей стороны: только он
+	// отличает завершение родителя от собственного deadline этой проверки.
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, dueCheckTimeout)
 	defer cancel()
 
 	lock := s.lockPass(ctx)
 	if lock.err != nil {
-		res.Reason = lockCaptureReason(lock.err)
+		res.Reason = lockCaptureReason(parent, lock.reason, lock.err)
 		if lock.hasReport {
 			mergeDueCleanup(&res, lock.report)
 		}
@@ -281,9 +287,7 @@ func (s *Service) checkDue(ctx context.Context, spaceID string) (res dueResult, 
 		return res, nil
 	}
 	defer func() {
-		if report := lock.release(); !report.OK {
-			mergeDueCleanup(&res, report)
-		}
+		mergeDueCleanup(&res, lock.release())
 	}()
 
 	res.Transitioned, err = s.transitionSpace(ctx, spaceID)
@@ -304,9 +308,17 @@ func compatibleCheckDue(result dueResult, err error) (bool, error) {
 }
 
 func mergeDueCleanup(result *dueResult, report LockReport) {
+	if report.OK && report.CloseError == nil && !report.BudgetExhausted {
+		return
+	}
 	result.CleanupFailed = true
-	if reason := cleanupReason(report); reason != "" {
-		result.CleanupReason = reason
+	if result.CleanupReason == "" {
+		if reason := cleanupReason(report); reason != "" {
+			result.CleanupReason = reason
+		}
+	}
+	if result.CleanupErr == nil {
+		result.CleanupErr = report.CleanupError()
 	}
 }
 

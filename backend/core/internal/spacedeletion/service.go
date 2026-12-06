@@ -21,6 +21,7 @@ import (
 
 	"github.com/andr-235/familyspace/core/internal/notification"
 	"github.com/andr-235/familyspace/core/internal/password"
+	"github.com/andr-235/familyspace/core/internal/pgadvisory"
 )
 
 const (
@@ -144,10 +145,12 @@ type Service struct {
 	now     func() time.Time
 	options Options
 
-	// acquireLocker — тестовая граница захвата advisory-блокировок. В
-	// production используется acquirePoolLocker; раздел 2 заменит её
-	// вызовом pgadvisory.Guard.
-	acquireLocker func(context.Context) (passLocker, error)
+	// acquireGuard — тестовая граница захвата advisory-блокировок. В
+	// production используется pgadvisory.Acquire через acquireGuardDefault.
+	// Возвращаемая функция освобождения соответствует терминальному
+	// ReleaseReport Guard и позволяет проверить адаптер без второго
+	// production-механизма.
+	acquireGuard func(context.Context) (pgadvisory.AcquireResult, lockRelease)
 
 	// passSteps — внутренняя тестовая граница шагов прохода. В production
 	// nil и используются реальные методы Service; публичный API не меняется.
@@ -172,9 +175,7 @@ func NewWithOptions(pool *pgxpool.Pool, objects ObjectStore, now func() time.Tim
 	if now == nil {
 		now = time.Now
 	}
-	service := &Service{pool: pool, objects: objects, now: now, options: options.normalized()}
-	service.acquireLocker = service.acquirePoolLocker
-	return service
+	return &Service{pool: pool, objects: objects, now: now, options: options.normalized()}
 }
 
 // Now возвращает текущее время сервиса в UTC с точностью PostgreSQL.

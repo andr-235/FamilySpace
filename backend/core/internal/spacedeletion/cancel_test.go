@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/andr-235/familyspace/core/internal/export"
+	"github.com/andr-235/familyspace/core/internal/pgadvisory"
 )
 
 // TestClassifyLocalCancellation проверяет уровень отдельной причины:
@@ -244,7 +245,7 @@ func TestProcessPassLocalCancellationWiring(t *testing.T) {
 		steps           *passSteps
 		passTimeout     time.Duration
 		parentCancelled bool
-		unlock          func(int64) (bool, error)
+		release         *pgadvisory.ReleaseReport
 		wantOutcome     Outcome
 		wantPurged      int
 		wantFailed      int
@@ -363,8 +364,12 @@ func TestProcessPassLocalCancellationWiring(t *testing.T) {
 				purgingIDs: func(context.Context) ([]string, error) { return []string{"space-1"}, nil },
 				purge:      func(context.Context, string) (bool, error) { return false, context.Canceled },
 			},
-			unlock: func(key int64) (bool, error) {
-				return key != export.ReconcileLockKey, nil
+			release: &pgadvisory.ReleaseReport{
+				FailedKey:    export.ReconcileLockKey,
+				HasFailedKey: true,
+				UnlockFalse:  true,
+				Excluded:     true,
+				Reason:       pgadvisory.ReasonAdvisoryUnlockFalse,
 			},
 			wantOutcome:   OutcomeRetryableFailure,
 			wantFailed:    1,
@@ -380,12 +385,11 @@ func TestProcessPassLocalCancellationWiring(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			unlock := test.unlock
-			if unlock == nil {
-				unlock = releaseAlways
+			report := pgadvisory.ReleaseReport{OK: true}
+			if test.release != nil {
+				report = *test.release
 			}
-			locker := &fakeLocker{tryFn: acquireAlways, unlockFn: unlock}
-			service := newPassTestService(locker, test.steps, test.passTimeout)
+			service := acquiredService(report, test.steps, test.passTimeout)
 
 			ctx := context.Background()
 			if test.parentCancelled {
@@ -463,8 +467,7 @@ func TestProcessPassParentDeadlineIsCancellation(t *testing.T) {
 				t.Fatalf("родительский контекст не завершился по deadline: %v", parent.Err())
 			}
 
-			locker := &fakeLocker{tryFn: acquireAlways, unlockFn: releaseAlways}
-			result := newPassTestService(locker, test.steps, time.Minute).
+			result := acquiredService(pgadvisory.ReleaseReport{OK: true}, test.steps, time.Minute).
 				processPass(parent, TriggerTick, 0, nil)
 
 			if result.Outcome != OutcomeCancelled {

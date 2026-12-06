@@ -21,8 +21,10 @@ var (
 	// очистка тем же проходом не завершена и ошибки нет. Такой проход не
 	// считается succeeded.
 	errIncompleteWork = errors.New("незавершённая работа прохода очистки")
-	// errLockManagement — ошибка управления advisory-блокировками. Полная
-	// безопасная обработка появится в разделе 2 (pgadvisory).
+	// errLockManagement — ошибка управления advisory-блокировками:
+	// получение/подготовка соединения, проверка остатков или неизвестный
+	// результат захвата. Освобождение ключей сообщает о себе отдельными
+	// sentinel-причинами pgadvisory, сохраняемыми через errors.Is.
 	errLockManagement = errors.New("ошибка управления advisory-блокировками")
 )
 
@@ -194,17 +196,22 @@ func markLockManagement(err error) error {
 	return fmt.Errorf("%w: %w", errLockManagement, err)
 }
 
-// cleanupReason возвращает закрытую безопасную категорию причины неуспешного
-// освобождения (design §10.2). Пустая строка означает, что отчёт не содержит
-// известной причины.
+// cleanupReason возвращает закрытую безопасную категорию первичной причины
+// неуспешного освобождения (design §9.3.8.5, §10.2). Ошибка unlock остаётся
+// первичной и не заменяется исчерпанием бюджета или ошибкой Close; причина
+// Close сохраняется отдельно в LockReport.CloseReason. Пустая строка означает,
+// что отчёт не содержит известной причины.
 func cleanupReason(report LockReport) string {
+	if report.Reason != "" {
+		return report.Reason
+	}
 	switch {
-	case report.Excluded && report.CloseError != nil:
-		return "advisory_connection_close_failed"
 	case report.UnlockFalse:
 		return "advisory_unlock_false"
 	case report.UnlockError != nil:
 		return "advisory_unlock_failed"
+	case report.BudgetExhausted:
+		return "advisory_cleanup_budget_exhausted"
 	case report.CloseError != nil:
 		return "advisory_connection_close_failed"
 	default:

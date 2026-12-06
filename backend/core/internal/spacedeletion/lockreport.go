@@ -3,74 +3,84 @@ package spacedeletion
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
-	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/andr-235/familyspace/core/internal/export"
+	"github.com/andr-235/familyspace/core/internal/pgadvisory"
 )
 
-// unlockTimeout ограничивает снятие одной advisory-блокировки. Значение
-// сохранено из существующего поведения; общий бюджет cleanup 4 секунды и
-// Hijack+Close относятся к разделу 2.
-const unlockTimeout = 5 * time.Second
+// errLockAdapter — противоречивый результат тестового адаптера или
+// недопустимая комбинация полей AcquireResult. Ошибка безопасна и не
+// превращается в ложный пропуск или успех.
+var errLockAdapter = errors.New("некорректный результат управления advisory-блокировками")
 
-// LockReport — результат освобождения advisory-блокировок прохода.
+// passLockKeys возвращает утверждённый порядок захвата:
+// PurgeLockKey → ReconcileLockKey. Ключи не сортируются, значения не
+// определяются адаптером.
+func passLockKeys() []int64 {
+	return []int64{PurgeLockKey, export.ReconcileLockKey}
+}
+
+// LockReport — результат освобождения advisory-блокировок прохода. OK
+// означает, что все учтённые ключи подтверждённо освобождены, а соединение
+// возвращено в пул. Reason — безопасная первичная причина неуспеха,
+// CloseReason — отдельная причина отказа Close. BudgetExhausted фиксирует
+// исчерпание единого cleanup-бюджета Guard.
 //
-// В разделе 1 отчёт честно фиксирует только фактически выполненные попытки:
-// OK == true означает, что каждый выполненный pg_advisory_unlock вернул true.
-// Это не доказывает завершение серверной сессии и безопасность возврата
-// соединения в пул: Hijack+Close и проверка остатков появятся в разделе 2.
-//
-// Тип временно размещён в spacedeletion; при реализации pgadvisory он
-// переедет туда без изменения смысла полей.
+// HasFailedKey отличает отсутствие проблемного ключа от валидного ключа 0.
 type LockReport struct {
-	OK          bool
-	FailedKey   int64
-	UnlockFalse bool
-	UnlockError error
-	CloseError  error
-	Excluded    bool
+	OK              bool
+	FailedKey       int64
+	HasFailedKey    bool
+	UnlockFalse     bool
+	UnlockError     error
+	CloseError      error
+	Excluded        bool
+	BudgetExhausted bool
+	Reason          string
+	CloseReason     string
 }
 
-// passLocker — минимальная тестовая граница захвата и освобождения
-// advisory-блокировок. Production-реализация — poolLocker поверх
-// *pgxpool.Conn; в разделе 2 её заменит pgadvisory.Guard.
-type passLocker interface {
-	tryLock(ctx context.Context, key int64) (bool, error)
-	unlock(ctx context.Context, key int64) (bool, error)
-	release()
-}
-
-type poolLocker struct {
-	conn *pgxpool.Conn
-}
-
-func (l *poolLocker) tryLock(ctx context.Context, key int64) (bool, error) {
-	var locked bool
-	err := l.conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked)
-	return locked, err
-}
-
-func (l *poolLocker) unlock(ctx context.Context, key int64) (bool, error) {
-	var unlocked bool
-	err := l.conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1)`, key).Scan(&unlocked)
-	return unlocked, err
-}
-
-func (l *poolLocker) release() {
-	l.conn.Release()
-}
-
-// acquirePoolLocker получает соединение пула и оборачивает его в passLocker.
-func (s *Service) acquirePoolLocker(ctx context.Context) (passLocker, error) {
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return nil, err
+// CleanupError возвращает типизированную безопасную ошибку cleanup. Исходные
+// sentinel-причины pgadvisory сохраняются через errors.Is, но их текст не
+// выводится: снаружи видна только безопасная категория операции.
+func (r LockReport) CleanupError() error {
+	if r.OK && r.CloseError == nil && !r.BudgetExhausted {
+		return nil
 	}
-	return &poolLocker{conn: conn}, nil
+	causes := make([]error, 0, 3)
+	switch {
+	case r.UnlockFalse:
+		causes = append(causes, fmt.Errorf("%w: key %d", pgadvisory.ErrUnlockFalse, r.FailedKey))
+	case r.UnlockError != nil:
+		causes = append(causes, fmt.Errorf("%w: %w", pgadvisory.ErrUnlockFailed, r.UnlockError))
+	}
+	if r.BudgetExhausted {
+		causes = append(causes, pgadvisory.ErrCleanupBudgetExhausted)
+	}
+	if r.CloseError != nil {
+		causes = append(causes, fmt.Errorf("%w: %w", pgadvisory.ErrCloseFailed, r.CloseError))
+	}
+	if len(causes) == 0 && !r.OK {
+		// Неуспешный отчёт без отдельной sentinel-причины означает
+		// недоказанное управление блокировками: для неизвестного захвата и
+		// ошибки проверки остатков своей sentinel-причины в pgadvisory нет.
+		causes = append(causes, errLockManagement)
+	}
+	if len(causes) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrUnavailable, &safeCause{
+		message: "ошибка управления advisory-блокировками",
+		cause:   errors.Join(causes...),
+	})
 }
+
+// lockRelease — терминальное освобождение Guard. Отдельный тип позволяет
+// подставить детерминированный отчёт в unit-тестах, не создавая второй
+// production-механизм управления блокировками.
+type lockRelease func() pgadvisory.ReleaseReport
 
 // lockCapture — результат захвата блокировок прохода. acquired == false при
 // skip или ошибке; outcome хранит конкретную причину пропуска.
@@ -81,95 +91,255 @@ type lockCapture struct {
 	hasReport bool
 	report    LockReport
 	release   func() LockReport
+	// reason — структурированная причина pgadvisory. Она сохраняет
+	// происхождение отказа (например, фактический отказ пула) независимо от
+	// контекстной ошибки внутри цепочки.
+	reason pgadvisory.Reason
 }
 
 // lockPass берёт advisory-блокировки прохода очистки пространств и сверки
-// экспорта на выделенном соединении. Порядок ключей сохранён:
-// PurgeLockKey → ReconcileLockKey.
-//
-// В разделе 1 при ошибке второго захвата первый ключ освобождается как
-// раньше, а отчёт фиксирует фактический результат. Безопасное исключение
-// соединения (Hijack+Close) и отказ от отдельной разблокировки принадлежат
-// разделу 2.
+// экспорта через принятый pgadvisory.Guard. Guard единолично владеет
+// выделенным соединением и освобождает ключи в обратном порядке.
 func (s *Service) lockPass(ctx context.Context) lockCapture {
-	acquire := s.acquireLocker
+	acquire := s.acquireGuard
 	if acquire == nil {
-		acquire = s.acquirePoolLocker
+		acquire = s.acquireGuardDefault
 	}
-	locker, err := acquire(ctx)
-	if err != nil {
-		return lockCapture{err: unavailable(err)}
-	}
-
-	purgeLocked, err := locker.tryLock(ctx, PurgeLockKey)
-	if err != nil {
-		locker.release()
-		return lockCapture{err: unavailable(markLockManagement(err))}
-	}
-	if !purgeLocked {
-		locker.release()
-		return lockCapture{outcome: OutcomeSkippedPurgeLock}
-	}
-
-	reconcileLocked, err := locker.tryLock(ctx, export.ReconcileLockKey)
-	if err != nil {
-		report := releaseLocks(locker, []int64{PurgeLockKey})
-		locker.release()
-		return lockCapture{
-			err:       unavailable(markLockManagement(err)),
-			hasReport: true,
-			report:    report,
-		}
-	}
-	if !reconcileLocked {
-		report := releaseLocks(locker, []int64{PurgeLockKey})
-		locker.release()
-		return lockCapture{
-			outcome:   OutcomeSkippedReconcileLock,
-			hasReport: true,
-			report:    report,
-		}
-	}
-
-	var (
-		once   sync.Once
-		report LockReport
-	)
-	release := func() LockReport {
-		once.Do(func() {
-			report = releaseLocks(locker, []int64{export.ReconcileLockKey, PurgeLockKey})
-			locker.release()
-		})
-		return report
-	}
-	return lockCapture{acquired: true, release: release}
+	result, release := acquire(ctx)
+	return adaptAcquireResult(ctx, result, release)
 }
 
-// releaseLocks освобождает ключи в переданном порядке и честно фиксирует
-// первый неуспех. В разделе 1 попытки не прерываются после первой ошибки:
-// прежнее поведение сохранено. Раздел 2 добавит остановку и исключение
-// соединения.
-func releaseLocks(locker passLocker, keys []int64) LockReport {
+// acquireGuardDefault — production-путь: один вызов pgadvisory.Acquire на
+// проход с утверждённым порядком ключей. Соединение Guard не используется для
+// доменных SQL.
+func (s *Service) acquireGuardDefault(ctx context.Context) (pgadvisory.AcquireResult, lockRelease) {
+	result := pgadvisory.Acquire(ctx, s.pool, passLockKeys()...)
+	if result.Guard == nil {
+		return result, nil
+	}
+	return result, result.Guard.Release
+}
+
+// adaptAcquireResult преобразует структурированный результат Guard в
+// внутренний lockCapture. Все четыре исхода обрабатываются явно; Busy сам по
+// себе не является достаточным основанием для пропуска.
+func adaptAcquireResult(ctx context.Context, result pgadvisory.AcquireResult,
+	release lockRelease,
+) lockCapture {
+	switch result.Outcome {
+	case pgadvisory.AcquireAcquired:
+		if release == nil {
+			return lockCapture{err: adapterLockError()}
+		}
+		var (
+			once  sync.Once
+			final LockReport
+		)
+		return lockCapture{
+			acquired: true,
+			release: func() LockReport {
+				once.Do(func() {
+					final = lockReportFromRelease(release())
+					final = attachCloseReports(final, preparationCloseReports(result))
+					final.BudgetExhausted = final.BudgetExhausted || result.BudgetExhausted
+				})
+				return final
+			},
+		}
+	case pgadvisory.AcquireBusy:
+		if !result.HasKey {
+			return lockCapture{err: adapterLockError()}
+		}
+		var outcome Outcome
+		switch result.Key {
+		case PurgeLockKey:
+			outcome = OutcomeSkippedPurgeLock
+		case export.ReconcileLockKey:
+			outcome = OutcomeSkippedReconcileLock
+		default:
+			return lockCapture{err: adapterLockError()}
+		}
+		capture := lockCapture{outcome: outcome}
+		if report, ok := acquisitionReport(result); ok {
+			capture.hasReport = true
+			capture.report = report
+		}
+		return capture
+	case pgadvisory.AcquireFailed:
+		report, hasReport := acquisitionReport(result)
+		return lockCapture{
+			err:       acquireFailureError(ctx, result, report),
+			hasReport: hasReport,
+			report:    report,
+			reason:    result.Reason,
+		}
+	case pgadvisory.AcquireUnknown:
+		report, hasReport := acquisitionReport(result)
+		return lockCapture{
+			err:       acquireUnknownError(ctx, result, report),
+			hasReport: hasReport,
+			report:    report,
+		}
+	default:
+		return lockCapture{err: adapterLockError()}
+	}
+}
+
+// acquisitionReport собирает отчёт о неуспехе подготовки/частичного захвата.
+// closeReports содержат ошибки Close исключённых соединений; при неуспешном
+// частичном освобождении последний элемент повторяет CloseError из
+// ReleaseReport и здесь не дублируется.
+//
+// Успешный Close исключённого соединения не отменяет ошибку управления
+// блокировками: при неизвестном захвате и ошибке проверки остатков доказанного
+// освобождения нет, поэтому отчёт обязателен даже без ошибки Close. Ошибка
+// получения соединения из пула и отмена родителя до проверки остатков cleanup
+// не создают: последняя не оставляет структурированного признака ошибки
+// проверки (Reason пуст), а успешный Close сам по себе не доказывает проблему.
+// Признак берётся из AcquireResult.Reason, а не из состояния контекста:
+// отмена и настоящая ошибка проверки неразличимы по остальным полям.
+func acquisitionReport(result pgadvisory.AcquireResult) (LockReport, bool) {
 	report := LockReport{OK: true}
-	for _, key := range keys {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), unlockTimeout)
-		unlocked, err := locker.unlock(unlockCtx, key)
-		cancel()
-		if err != nil {
+	hasReport := false
+	if result.Release != nil {
+		report = lockReportFromRelease(*result.Release)
+		hasReport = true
+	}
+	report = attachCloseReports(report, preparationCloseReports(result))
+	report.BudgetExhausted = report.BudgetExhausted || result.BudgetExhausted
+	if report.CloseError != nil || report.BudgetExhausted {
+		hasReport = true
+	}
+	switch result.Outcome {
+	case pgadvisory.AcquireUnknown:
+		report.OK = false
+		if report.Reason == "" {
+			report.Reason = string(pgadvisory.ReasonAdvisoryAcquireUnknown)
+		}
+		hasReport = true
+	case pgadvisory.AcquireFailed:
+		// Ошибка пула и отмена до получения соединения не доказывают
+		// проблему с уже взятыми блокировками; исключённое соединение
+		// оставляет CloseReport. Остальные отказы подготовки означают, что
+		// чистота соединения не подтверждена. Исчерпание бюджета сохраняется
+		// отдельным полем и не подменяет основную причину захвата.
+		if result.Release == nil && len(result.CloseReports) > 0 &&
+			result.Reason == pgadvisory.ReasonAdvisoryAcquireUnknown {
 			report.OK = false
-			report.FailedKey = key
-			if report.UnlockError == nil {
-				report.UnlockError = err
-			}
+			report.Reason = string(pgadvisory.ReasonAdvisoryAcquireUnknown)
+			hasReport = true
+		}
+	}
+	return report, hasReport
+}
+
+// preparationCloseReports возвращает ошибки Close, относящиеся к
+// предварительным исключениям. Последний отчёт при неуспешном частичном
+// освобождении является копией CloseError в ReleaseReport.
+func preparationCloseReports(result pgadvisory.AcquireResult) []pgadvisory.CloseReport {
+	reports := result.CloseReports
+	if result.Release != nil && !result.Release.OK &&
+		result.Release.CloseError != nil && len(reports) > 0 {
+		reports = reports[:len(reports)-1]
+	}
+	return reports
+}
+
+func attachCloseReports(report LockReport, reports []pgadvisory.CloseReport) LockReport {
+	for _, closeReport := range reports {
+		if closeReport.Err == nil {
 			continue
 		}
-		if !unlocked {
-			report.OK = false
-			report.FailedKey = key
-			report.UnlockFalse = true
+		report.Excluded = true
+		if report.CloseError == nil {
+			report.CloseError = closeReport.Err
+		} else {
+			report.CloseError = errors.Join(report.CloseError, closeReport.Err)
+		}
+		if report.CloseReason == "" {
+			report.CloseReason = string(closeReport.Reason)
 		}
 	}
 	return report
+}
+
+// acquireFailureError сохраняет типизированную cleanup-причину, если она
+// есть. Иначе ошибка получения соединения относится к postgres_unavailable,
+// а ошибка проверки/подготовки — к advisory_acquire_unknown. Завершение
+// родителя и локальный deadline операции различает lockCaptureReason по
+// отдельно переданному родительскому контексту, а не по тексту ошибки.
+func acquireFailureError(ctx context.Context, result pgadvisory.AcquireResult,
+	report LockReport,
+) error {
+	if result.Release != nil {
+		// Неуспешное частичное освобождение: первична причина Release, а не
+		// факт занятости второго ключа.
+		if err := report.CleanupError(); err != nil {
+			return err
+		}
+	}
+	var base error
+	switch {
+	case ctx.Err() != nil:
+		base = unavailable(ctx.Err())
+	case result.Reason == pgadvisory.ReasonPostgresUnavailable:
+		base = unavailable(result.Err)
+	default:
+		err := result.Err
+		if err == nil {
+			err = errLockAdapter
+		}
+		base = unavailable(markLockManagement(err))
+	}
+	if cleanupErr := report.CleanupError(); cleanupErr != nil {
+		return errors.Join(base, cleanupErr)
+	}
+	return base
+}
+
+// acquireUnknownError не продолжает доменную обработку и не доказывает
+// освобождение ключей. Неизвестный результат всегда относится к
+// advisory_acquire_unknown: ошибка контекста помечается как ошибка управления
+// блокировками, остальные причины не переклассифицируются по структуре пула.
+// Окончательную категорию с учётом состояния родителя возвращает
+// lockCaptureReason; ошибки Close подготовки сохраняются в цепочке отдельно.
+func acquireUnknownError(ctx context.Context, result pgadvisory.AcquireResult,
+	report LockReport,
+) error {
+	var base error
+	switch {
+	case ctx.Err() != nil:
+		base = unavailable(markLockManagement(ctx.Err()))
+	default:
+		err := result.Err
+		if err == nil {
+			err = errLockAdapter
+		}
+		base = unavailable(markLockManagement(err))
+	}
+	if cleanupErr := report.CleanupError(); cleanupErr != nil {
+		return errors.Join(base, cleanupErr)
+	}
+	return base
+}
+
+func adapterLockError() error {
+	return unavailable(markLockManagement(errLockAdapter))
+}
+
+func lockReportFromRelease(report pgadvisory.ReleaseReport) LockReport {
+	return LockReport{
+		OK:              report.OK,
+		FailedKey:       report.FailedKey,
+		HasFailedKey:    report.HasFailedKey,
+		UnlockFalse:     report.UnlockFalse,
+		UnlockError:     report.UnlockError,
+		CloseError:      report.CloseError,
+		Excluded:        report.Excluded,
+		BudgetExhausted: report.BudgetExhausted,
+		Reason:          string(report.Reason),
+		CloseReason:     string(report.CloseReason),
+	}
 }
 
 func skipReason(outcome Outcome) string {
@@ -183,16 +353,42 @@ func skipReason(outcome Outcome) string {
 	}
 }
 
-func lockCaptureReason(err error) string {
+// lockCaptureReason классифицирует неуспешный захват. Родительский контекст
+// имеет наивысший приоритет: его завершение означает context_cancelled даже
+// при одновременном отказе пула. Ошибки проверки остатков и неизвестный захват
+// относятся к advisory_acquire_unknown, фактический отказ пула сохраняет
+// postgres_unavailable. Самостоятельные cleanup-причины различаются по
+// первичности: unlock остаётся важнее исчерпания бюджета и ошибки Close.
+func lockCaptureReason(parent context.Context, reason pgadvisory.Reason, err error) string {
 	switch {
-	case errors.Is(err, context.Canceled):
+	case parent != nil && parent.Err() != nil:
+		// Завершение родителя по context.Canceled или собственному
+		// context.DeadlineExceeded означает cancelled. Состояние родителя
+		// проверяется отдельно от производного контекста CheckDue, чтобы
+		// его собственный deadline не был принят за остановку родителя.
 		return "context_cancelled"
 	case errors.Is(err, errLockManagement):
+		return "advisory_acquire_unknown"
+	case reason == pgadvisory.ReasonPostgresUnavailable:
+		// Фактический отказ получения соединения из пула сохраняет свою
+		// категорию даже тогда, когда его цепочка содержит локальный
+		// context.Canceled или context.DeadlineExceeded (connect_timeout).
+		// Ошибка Close подготовки сохраняется отдельно в CleanupReason.
+		return string(pgadvisory.ReasonPostgresUnavailable)
+	case errors.Is(err, pgadvisory.ErrUnlockFalse):
+		return "advisory_unlock_false"
+	case errors.Is(err, pgadvisory.ErrUnlockFailed):
+		return "advisory_unlock_failed"
+	case errors.Is(err, pgadvisory.ErrCleanupBudgetExhausted):
+		return "advisory_cleanup_budget_exhausted"
+	case errors.Is(err, pgadvisory.ErrCloseFailed):
+		return "advisory_connection_close_failed"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// Локальная отмена или собственный deadline инфраструктурной
+		// операции при живом родителе: результат захвата не доказан, но
+		// недоступность PostgreSQL не установлена.
 		return "advisory_acquire_unknown"
 	default:
 		return "postgres_unavailable"
 	}
 }
-
-// compile-time проверка production-адаптера.
-var _ passLocker = (*poolLocker)(nil)

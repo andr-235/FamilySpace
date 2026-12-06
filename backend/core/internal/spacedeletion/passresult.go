@@ -138,6 +138,7 @@ type passFacts struct {
 
 	cleanupFailed bool
 	cleanupReason string
+	cleanupErr    error
 }
 
 // recordError накапливает ошибку шага и классифицирует её тем же
@@ -179,12 +180,17 @@ func (f passFacts) outcomeClass() failureClass {
 }
 
 func (f *passFacts) mergeCleanup(report LockReport) {
-	if report.OK {
+	if report.OK && report.CloseError == nil && !report.BudgetExhausted {
 		return
 	}
 	f.cleanupFailed = true
-	if reason := cleanupReason(report); reason != "" {
-		f.cleanupReason = reason
+	if f.cleanupReason == "" {
+		if reason := cleanupReason(report); reason != "" {
+			f.cleanupReason = reason
+		}
+	}
+	if f.cleanupErr == nil {
+		f.cleanupErr = report.CleanupError()
 	}
 }
 
@@ -222,6 +228,12 @@ func (f passFacts) result() PassResult {
 		case f.cleanupFailed:
 			result.Outcome = failureOutcome(f.purged)
 			result.Err = f.firstErr
+			if result.Err == nil {
+				// При отсутствии первичной ошибки cleanup-причина
+				// сохраняется типизированно через безопасную обёртку
+				// ErrUnavailable.
+				result.Err = f.cleanupErr
+			}
 			if result.Err == nil {
 				result.Err = ErrUnavailable
 			}
