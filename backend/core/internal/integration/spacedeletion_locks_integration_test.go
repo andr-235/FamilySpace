@@ -13,6 +13,7 @@ import (
 
 	"github.com/andr-235/familyspace/core/internal/export"
 	"github.com/andr-235/familyspace/core/internal/spacedeletion"
+	"github.com/andr-235/familyspace/core/internal/storage"
 )
 
 // advisoryTryLock пытается взять session-level advisory-блокировку на
@@ -69,6 +70,88 @@ func TestSpacePurgeAdvisoryLocksReleasedAfterPass(t *testing.T) {
 	}
 
 	probe := connect(t, env.schema.dsn)
+	advisoryLock(t, probe, spacedeletion.PurgeLockKey)
+	advisoryUnlock(t, probe, spacedeletion.PurgeLockKey)
+	advisoryLock(t, probe, export.ReconcileLockKey)
+	advisoryUnlock(t, probe, export.ReconcileLockKey)
+}
+
+// TestSpacePurgeRunBackoffHoldsNoLocks проверяет на реальном PostgreSQL, что в
+// окне ожидания ускоренного повтора планировщик не удерживает advisory-ключи:
+// после первого повторяемого прохода оба ключа можно взять другой сессией.
+func TestSpacePurgeRunBackoffHoldsNoLocks(t *testing.T) {
+	env := newSetupEnvironmentWithExportStore(t, func(client *storage.Client) export.ObjectStore {
+		return &faultStore{ObjectStore: client, failList: true}
+	})
+	state := env.setupTwoMembers(t)
+	if response := env.startDeletionAs(t, state.OwnerClient, state.OwnerCSRF,
+		setupTestPassword); response.Status != http.StatusOK {
+		t.Fatalf("запуск удаления вернул %d: %s", response.Status, response.string(t))
+	}
+	env.forceDeletionDue(t, state.SpaceID)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.deletions.Run(ctx, discardLogger())
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Run не завершился после отмены")
+		}
+	})
+
+	waitUntil := time.Now().Add(15 * time.Second)
+	for env.readSpaceDeletionByID(t, state.SpaceID).State != "purging" {
+		if time.Now().After(waitUntil) {
+			t.Fatal("первый проход не перевёл пространство в purging")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Переход в purging фиксируется внутри первого прохода, который затем
+	// завершается повторяемой ошибкой S3. Пока проход удерживает ключи, проба
+	// их не получит; успех пробы означает, что проход завершён и цикл ждёт
+	// ускоренный повтор.
+	probe := connect(t, env.schema.dsn)
+	for {
+		if time.Now().After(waitUntil) {
+			t.Fatal("не дождались завершения первого прохода и окна ожидания")
+		}
+		if !advisoryTryLock(t, probe, spacedeletion.PurgeLockKey) {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		locked := advisoryTryLock(t, probe, export.ReconcileLockKey)
+		advisoryUnlock(t, probe, spacedeletion.PurgeLockKey)
+		if !locked {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		advisoryUnlock(t, probe, export.ReconcileLockKey)
+		break
+	}
+
+	if got := env.readSpaceDeletionByID(t, state.SpaceID).State; got != "purging" {
+		t.Fatalf("во время ожидания повтора состояние %q, ожидалось purging", got)
+	}
+	if acquired := env.pool.Stat().AcquiredConns(); acquired != 0 {
+		t.Fatalf("во время ожидания повтора пул удерживает %d соединений", acquired)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run не завершился после отмены")
+	}
+	if acquired := env.pool.Stat().AcquiredConns(); acquired != 0 {
+		t.Fatalf("после остановки пул удерживает %d соединений", acquired)
+	}
 	advisoryLock(t, probe, spacedeletion.PurgeLockKey)
 	advisoryUnlock(t, probe, spacedeletion.PurgeLockKey)
 	advisoryLock(t, probe, export.ReconcileLockKey)

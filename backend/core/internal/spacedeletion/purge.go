@@ -21,39 +21,18 @@ type ObjectStore interface {
 }
 
 // Run запускает планировщик: первый проход выполняется сразу при старте (это
-// продолжает очистку после перезапуска), далее — каждые Interval. После
-// отмены родительского контекста новый проход не начинается.
+// продолжает очистку после перезапуска), далее — каждые Interval. Ускоренные
+// повторы 15/30/60 секунд выполняются в том же цикле; после исчерпания бюджета
+// работают только штатные тики. После отмены родительского контекста новый
+// проход не начинается.
 func (s *Service) Run(ctx context.Context, logger *slog.Logger) {
-	pass := func() {
-		purged, err := s.ProcessDue(ctx, logger)
-		if err != nil {
-			logWarn(logger, "проход очистки пространств не выполнен", err)
-			return
-		}
-		if purged > 0 {
-			if logger != nil {
-				logger.Info("пространства очищены", "count", purged)
-			}
-		}
-	}
-
 	if ctx.Err() != nil {
 		return
 	}
-	pass()
-	ticker := time.NewTicker(s.options.Interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if ctx.Err() != nil {
-				return
-			}
-			pass()
-		}
-	}
+	timers := newRealRunTimers(s.options.Interval)
+	s.runLoop(ctx, logger, timers, func(ctx context.Context, trigger Trigger, attempt int) PassResult {
+		return s.processPass(ctx, trigger, attempt, logger)
+	})
 }
 
 // ProcessDue выполняет один проход и сохраняет прежний публичный контракт:
@@ -64,9 +43,9 @@ func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (int, err
 }
 
 // ProcessPass выполняет один проход и возвращает типизированный результат.
-// Trigger и Attempt фиксируются в результате; повторы и событийный цикл
-// появятся в разделах 4 и 6. Переход внутри прохода не создаёт отдельный Wake:
-// тот же проход продолжает очистку.
+// Trigger и Attempt фиксируются в результате. Ускоренные повторы и событийный
+// цикл живут в Run; Transition внутри прохода не создаёт отдельный Wake: тот
+// же проход продолжает очистку.
 func (s *Service) ProcessPass(ctx context.Context) PassResult {
 	return s.processPass(ctx, TriggerTick, 0, nil)
 }
