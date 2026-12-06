@@ -35,7 +35,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_IMAGE: golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d
   NODE_IMAGE: node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
 
 defaults:
@@ -53,32 +52,87 @@ jobs:
           persist-credentials: false
       - run: docker compose --env-file .env.example --profile test config --quiet
 
-  go:
-    name: Go checks / ${{ matrix.module }}
+  go_dependencies:
+    name: Go dependency cache
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - module: backend/core
-            test_flags: ''
-          - module: backend/chat
-            test_flags: ''
-          - module: tools
-            test_flags: '-race'
-    env:
-      MODULE: ${{ matrix.module }}
-      TEST_FLAGS: ${{ matrix.test_flags }}
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Vet and unit tests
+      - name: Restore Go modules
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: modules
+        continue-on-error: true
+        with:
+          path: '${{ runner.temp }}/familyspace-go-mod'
+          key: "${{ runner.os }}-${{ runner.arch }}-familyspace-go-mod-v1-${{ hashFiles('backend/core/go.mod', 'backend/core/go.sum', 'backend/chat/go.mod', 'backend/chat/go.sum', 'tools/go.mod', 'tools/go.sum') }}"
+          restore-keys: '${{ runner.os }}-${{ runner.arch }}-familyspace-go-mod-v1-'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.modules.outputs.cache-hit != 'true'
+        with:
+          go-version-file: backend/core/go.mod
+          cache: false
+      - name: Download modules once
+        if: steps.modules.outputs.cache-hit != 'true'
+        env:
+          GOMODCACHE: '${{ runner.temp }}/familyspace-go-mod'
         run: |
-          docker run --rm --mount "type=bind,source=$PWD/$MODULE,target=/src,readonly" \
-            --workdir /src --env CGO_ENABLED=1 --env GOFLAGS=-mod=readonly --env TEST_FLAGS "$GO_IMAGE" \
-            sh -ec 'go vet ./...; if [ "$TEST_FLAGS" = "-race" ]; then set -- -race; fi; go test "$@" -count=1 -timeout=8m ./...'
+          for module in backend/core backend/chat tools; do
+            (cd "$module" && go mod download)
+          done
+      - name: Save dependencies for downstream jobs
+        if: steps.modules.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: '${{ runner.temp }}/familyspace-go-mod'
+          key: "${{ runner.os }}-${{ runner.arch }}-familyspace-go-mod-v1-${{ hashFiles('backend/core/go.mod', 'backend/core/go.sum', 'backend/chat/go.mod', 'backend/chat/go.sum', 'tools/go.mod', 'tools/go.sum') }}"
+
+  go:
+    name: Go checks
+    needs: go_dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      GOFLAGS: -mod=readonly
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/core/go.mod
+          cache: false
+        id: setup
+      - name: Set shared module cache directory
+        id: cache_dir
+        run: echo "GOMODCACHE=$RUNNER_TEMP/familyspace-go-mod" >> "$GITHUB_ENV"
+      - name: Restore Go modules
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: '${{ runner.temp }}/familyspace-go-mod'
+          key: "${{ runner.os }}-${{ runner.arch }}-familyspace-go-mod-v1-${{ hashFiles('backend/core/go.mod', 'backend/core/go.sum', 'backend/chat/go.mod', 'backend/chat/go.sum', 'tools/go.mod', 'tools/go.sum') }}"
+      - name: Core vet and unit tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.cache_dir.outcome == 'success' }}
+        working-directory: backend/core
+        run: |
+          go vet ./...
+          go test -count=1 -timeout=8m ./...
+      - name: Chat vet and unit tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.cache_dir.outcome == 'success' }}
+        working-directory: backend/chat
+        run: |
+          go vet ./...
+          go test -count=1 -timeout=8m ./...
+      - name: Tools vet and race tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.cache_dir.outcome == 'success' }}
+        working-directory: tools
+        run: |
+          go vet ./...
+          go test -race -count=1 -timeout=8m ./...
 
   web:
     name: Web checks
@@ -109,43 +163,46 @@ jobs:
             npx --yes --package '@fission-ai/openspec@1.16.0' openspec validate --all --strict --no-interactive
 
   docker_tests:
-    name: Docker checks / ${{ matrix.suite }}
-    needs: compose
+    name: Docker checks
+    needs: [compose, go_dependencies]
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [core, chat, gateway]
+    timeout-minutes: 35
     env:
-      COMPOSE_PROJECT_NAME: familyspace-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}
+      COMPOSE_PROJECT_NAME: familyspace-ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Restore Go modules
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: '${{ runner.temp }}/familyspace-go-mod'
+          key: "${{ runner.os }}-${{ runner.arch }}-familyspace-go-mod-v1-${{ hashFiles('backend/core/go.mod', 'backend/core/go.sum', 'backend/chat/go.mod', 'backend/chat/go.sum', 'tools/go.mod', 'tools/go.sum') }}"
+      - name: Start one isolated stack
+        id: stack
+        run: |
+          mkdir -p "$RUNNER_TEMP/familyspace-go-mod" "$RUNNER_TEMP/familyspace-go-build"
+          docker compose --env-file .env.example up --build --wait --wait-timeout 300 gateway
 
       - name: Core tests (PostgreSQL and SeaweedFS)
-        if: matrix.suite == 'core'
+        if: ${{ !cancelled() && steps.stack.outcome == 'success' }}
         run: |
-          docker compose --env-file .env.example run --build --rm -T -e CGO_ENABLED=1 core-integration-test \
-            go test -race -tags=integration -count=1 -timeout=12m ./...
-
-      - name: Start Core and Chat
-        if: matrix.suite == 'chat'
-        run: docker compose --env-file .env.example up --build --wait --wait-timeout 300 core-api chat
+          docker compose --env-file .env.example run --rm --no-deps -T \
+            -u "$(id -u):$(id -g)" -e CGO_ENABLED=1 -e GOMODCACHE=/ci/go-mod -e GOCACHE=/ci/go-build \
+            -v "$RUNNER_TEMP/familyspace-go-mod:/ci/go-mod" -v "$RUNNER_TEMP/familyspace-go-build:/ci/go-build" \
+            core-integration-test go test -race -tags=integration -count=1 -timeout=12m ./...
 
       - name: Chat tests (PostgreSQL and Core API)
-        if: matrix.suite == 'chat'
+        if: ${{ !cancelled() && steps.stack.outcome == 'success' }}
         run: |
-          docker compose --env-file .env.example run --rm --no-deps -T -e CGO_ENABLED=1 chat-integration-test \
-            go test -race -tags=integration -count=1 -timeout=8m ./...
-
-      - name: Start the gateway stack
-        if: matrix.suite == 'gateway'
-        run: docker compose --env-file .env.example up --build --wait --wait-timeout 300 gateway
+          docker compose --env-file .env.example run --rm --no-deps -T \
+            -u "$(id -u):$(id -g)" -e CGO_ENABLED=1 -e GOMODCACHE=/ci/go-mod -e GOCACHE=/ci/go-build \
+            -v "$RUNNER_TEMP/familyspace-go-mod:/ci/go-mod" -v "$RUNNER_TEMP/familyspace-go-build:/ci/go-build" \
+            chat-integration-test go test -race -tags=integration -count=1 -timeout=8m ./...
 
       - name: Gateway smoke
-        if: matrix.suite == 'gateway'
+        if: ${{ !cancelled() && steps.stack.outcome == 'success' }}
         run: docker compose --env-file .env.example run --build --rm --no-deps -T smoke
 
       - name: Show Compose status on failure
@@ -153,17 +210,18 @@ jobs:
         run: docker compose --env-file .env.example --profile test ps --all
 
       - name: Remove the isolated stack
-        if: always()
+        if: always() && steps.stack.outcome != 'skipped'
         run: docker compose --env-file .env.example --profile test down --volumes --remove-orphans
 
   result:
     name: CI result
-    needs: [compose, go, web, openspec, docker_tests]
+    needs: [compose, go_dependencies, go, web, openspec, docker_tests]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
       COMPOSE_RESULT: ${{ needs.compose.result }}
+      GO_DEPENDENCIES_RESULT: ${{ needs.go_dependencies.result }}
       GO_RESULT: ${{ needs.go.result }}
       WEB_RESULT: ${{ needs.web.result }}
       OPENSPEC_RESULT: ${{ needs.openspec.result }}
@@ -174,8 +232,8 @@ jobs:
           {
             echo '| Check | Result |'
             echo '| --- | --- |'
-            printf '| %s | %s |\n' Compose "$COMPOSE_RESULT" Go "$GO_RESULT" Web "$WEB_RESULT" OpenSpec "$OPENSPEC_RESULT" Docker "$DOCKER_RESULT"
+            printf '| %s | %s |\n' Compose "$COMPOSE_RESULT" "Go dependencies" "$GO_DEPENDENCIES_RESULT" Go "$GO_RESULT" Web "$WEB_RESULT" OpenSpec "$OPENSPEC_RESULT" Docker "$DOCKER_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
-          for result in "$COMPOSE_RESULT" "$GO_RESULT" "$WEB_RESULT" "$OPENSPEC_RESULT" "$DOCKER_RESULT"; do
+          for result in "$COMPOSE_RESULT" "$GO_DEPENDENCIES_RESULT" "$GO_RESULT" "$WEB_RESULT" "$OPENSPEC_RESULT" "$DOCKER_RESULT"; do
             test "$result" = success || exit 1
           done
