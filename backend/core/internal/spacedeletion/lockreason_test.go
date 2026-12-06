@@ -1290,3 +1290,209 @@ func TestCleanupReasonKeepsPrimaryCause(t *testing.T) {
 		}
 	}
 }
+
+// TestProcessPassReasonKeepsPrimaryCause — регрессия D1 задачи 5.2: первичная
+// причина отказа захвата не перезаписывается вторичной cleanup-ошибкой в
+// фактически записанном терминальном событии. Cleanup-причины остаются
+// доступны через типизированный отчёт и errors.Is. Матрица покрывает отказ
+// пула, неизвестный и доказанный отказ захвата, а также приоритет
+// unlock → бюджет → Close внутри cleanup.
+func TestProcessPassReasonKeepsPrimaryCause(t *testing.T) {
+	t.Parallel()
+
+	closeErr := errors.New("close failed")
+	unlockErr := errors.New("unlock failed")
+	pgErr := &pgconn.PgError{Code: "08006"}
+
+	closeReport := pgadvisory.CloseReport{
+		Err:    closeErr,
+		Reason: pgadvisory.ReasonAdvisoryConnectionCloseFailed,
+	}
+	unlockFailed := failUnlockReport()
+	unlockFalseTriple := pgadvisory.ReleaseReport{
+		FailedKey:       export.ReconcileLockKey,
+		HasFailedKey:    true,
+		UnlockFalse:     true,
+		Excluded:        true,
+		BudgetExhausted: true,
+		CloseError:      closeErr,
+		Reason:          pgadvisory.ReasonAdvisoryUnlockFalse,
+		CloseReason:     pgadvisory.ReasonAdvisoryConnectionCloseFailed,
+	}
+	unlockTriple := pgadvisory.ReleaseReport{
+		FailedKey:       export.ReconcileLockKey,
+		HasFailedKey:    true,
+		UnlockError:     unlockErr,
+		Excluded:        true,
+		BudgetExhausted: true,
+		CloseError:      closeErr,
+		Reason:          pgadvisory.ReasonAdvisoryUnlockFailed,
+		CloseReason:     pgadvisory.ReasonAdvisoryConnectionCloseFailed,
+	}
+	budgetClose := pgadvisory.ReleaseReport{
+		FailedKey:       export.ReconcileLockKey,
+		HasFailedKey:    true,
+		Excluded:        true,
+		BudgetExhausted: true,
+		CloseError:      closeErr,
+		Reason:          pgadvisory.ReasonAdvisoryCleanupBudgetExhausted,
+		CloseReason:     pgadvisory.ReasonAdvisoryConnectionCloseFailed,
+	}
+	closeOnly := pgadvisory.ReleaseReport{
+		FailedKey:    export.ReconcileLockKey,
+		HasFailedKey: true,
+		Excluded:     true,
+		CloseError:   closeErr,
+		Reason:       pgadvisory.ReasonAdvisoryConnectionCloseFailed,
+		CloseReason:  pgadvisory.ReasonAdvisoryConnectionCloseFailed,
+	}
+
+	releaseFailure := func(report pgadvisory.ReleaseReport) pgadvisory.AcquireResult {
+		return pgadvisory.AcquireResult{
+			Outcome: pgadvisory.AcquireFailed,
+			Busy:    true,
+			Key:     export.ReconcileLockKey,
+			HasKey:  true,
+			Release: &report,
+			Err:     report.Err(),
+			Reason:  report.Reason,
+		}
+	}
+
+	tests := []struct {
+		name        string
+		result      pgadvisory.AcquireResult
+		wantReason  string
+		wantCleanup string
+		wantErrs    []error
+	}{
+		{
+			name: "отказ пула и ошибка Close",
+			result: pgadvisory.AcquireResult{
+				Outcome:      pgadvisory.AcquireFailed,
+				Err:          pgErr,
+				Reason:       pgadvisory.ReasonPostgresUnavailable,
+				CloseReports: []pgadvisory.CloseReport{closeReport},
+			},
+			wantReason:  reasonPostgresUnavailable,
+			wantCleanup: reasonAdvisoryConnectionCloseFailed,
+			wantErrs: []error{ErrUnavailable, errPostgresUnavailable,
+				pgadvisory.ErrCloseFailed},
+		},
+		{
+			name: "неизвестный результат захвата и ошибка Close",
+			result: pgadvisory.AcquireResult{
+				Outcome:      pgadvisory.AcquireUnknown,
+				Err:          errors.New("команда захвата не подтверждена"),
+				Key:          PurgeLockKey,
+				HasKey:       true,
+				CloseReports: []pgadvisory.CloseReport{closeReport},
+			},
+			wantReason:  reasonAdvisoryAcquireUnknown,
+			wantCleanup: reasonAdvisoryAcquireUnknown,
+			wantErrs: []error{ErrUnavailable, errLockManagement,
+				pgadvisory.ErrCloseFailed},
+		},
+		{
+			name: "неизвестный результат захвата и ошибка unlock",
+			result: pgadvisory.AcquireResult{
+				Outcome: pgadvisory.AcquireUnknown,
+				Err:     errors.New("команда захвата не подтверждена"),
+				Key:     export.ReconcileLockKey,
+				HasKey:  true,
+				Release: &unlockFailed,
+				Reason:  unlockFailed.Reason,
+			},
+			wantReason:  reasonAdvisoryAcquireUnknown,
+			wantCleanup: reasonAdvisoryUnlockFailed,
+			wantErrs: []error{ErrUnavailable, errLockManagement,
+				pgadvisory.ErrUnlockFailed},
+		},
+		{
+			name: "доказанный отказ захвата и ошибка Close",
+			result: pgadvisory.AcquireResult{
+				Outcome:      pgadvisory.AcquireFailed,
+				Err:          pgadvisory.ErrNoKeys,
+				CloseReports: []pgadvisory.CloseReport{closeReport},
+			},
+			wantReason:  reasonAdvisoryAcquireFailed,
+			wantCleanup: reasonAdvisoryConnectionCloseFailed,
+			wantErrs: []error{ErrUnavailable, pgadvisory.ErrNoKeys,
+				pgadvisory.ErrCloseFailed},
+		},
+		{
+			name:        "unlock failure, исчерпание бюджета и ошибка Close",
+			result:      releaseFailure(unlockTriple),
+			wantReason:  reasonAdvisoryUnlockFailed,
+			wantCleanup: reasonAdvisoryUnlockFailed,
+			wantErrs: []error{ErrUnavailable, pgadvisory.ErrUnlockFailed,
+				pgadvisory.ErrCleanupBudgetExhausted, pgadvisory.ErrCloseFailed},
+		},
+		{
+			name:        "unlock false, исчерпание бюджета и ошибка Close",
+			result:      releaseFailure(unlockFalseTriple),
+			wantReason:  reasonAdvisoryUnlockFalse,
+			wantCleanup: reasonAdvisoryUnlockFalse,
+			wantErrs: []error{ErrUnavailable, pgadvisory.ErrUnlockFalse,
+				pgadvisory.ErrCleanupBudgetExhausted, pgadvisory.ErrCloseFailed},
+		},
+		{
+			name:        "исчерпание бюджета и ошибка Close",
+			result:      releaseFailure(budgetClose),
+			wantReason:  reasonAdvisoryCleanupBudgetExhausted,
+			wantCleanup: reasonAdvisoryCleanupBudgetExhausted,
+			wantErrs: []error{ErrUnavailable, pgadvisory.ErrCleanupBudgetExhausted,
+				pgadvisory.ErrCloseFailed},
+		},
+		{
+			name:        "только ошибка Close",
+			result:      releaseFailure(closeOnly),
+			wantReason:  reasonAdvisoryConnectionCloseFailed,
+			wantCleanup: reasonAdvisoryConnectionCloseFailed,
+			wantErrs:    []error{ErrUnavailable, pgadvisory.ErrCloseFailed},
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			logger, logs := newJSONLogCapture()
+			pass := newPassTestService(test.result, nil, idleSteps(), 0).
+				processPass(context.Background(), TriggerTick, 0, logger)
+
+			if pass.Outcome != OutcomeRetryableFailure {
+				t.Fatalf("Outcome = %q, ожидался %q (err=%v)",
+					pass.Outcome, OutcomeRetryableFailure, pass.ResultError())
+			}
+			if !pass.CleanupFailed {
+				t.Fatal("CleanupFailed = false при неуспешном cleanup")
+			}
+			if pass.CleanupReason != test.wantCleanup {
+				t.Fatalf("CleanupReason = %q, ожидалось %q",
+					pass.CleanupReason, test.wantCleanup)
+			}
+			for _, want := range test.wantErrs {
+				if !errors.Is(pass.ResultError(), want) {
+					t.Fatalf("ResultError = %v, потеряна причина %v",
+						pass.ResultError(), want)
+				}
+			}
+
+			incomplete := singleRecord(t, parseLogRecords(t, logs), purgeEventPassIncomplete)
+			if incomplete["reason"] != test.wantReason {
+				t.Fatalf("reason = %v, ожидалась первичная категория %q",
+					incomplete["reason"], test.wantReason)
+			}
+			if incomplete["level"] != "WARN" {
+				t.Fatalf("level = %v, ожидался WARN", incomplete["level"])
+			}
+			if incomplete["outcome"] != string(OutcomeRetryableFailure) {
+				t.Fatalf("outcome = %v, ожидался %q",
+					incomplete["outcome"], OutcomeRetryableFailure)
+			}
+			assertNoForbiddenLogData(t, logs.String())
+		})
+	}
+}

@@ -252,20 +252,39 @@ func safePassReason(result PassResult) string {
 }
 
 // reasonFromError выбирает категорию по типизированным признакам ошибки
-// (errors.Is/errors.As), а не по тексту. Пустая строка — причина не
-// распознана.
+// (errors.Is/errors.As), а не по тексту. Первичная причина операции имеет
+// приоритет над вторичной cleanup-ошибкой: очистка не перезаписывает отказ
+// захвата или доменную ошибку (design §9.3.8.5, §10.2). Cleanup-категория
+// выбирается только при отсутствии собственной причины операции, а внутри
+// cleanup сохраняется приоритет unlock → бюджет → Close. Пустая строка —
+// причина не распознана.
 func reasonFromError(err error) string {
-	switch {
-	case err == nil:
+	if err == nil {
 		return ""
-	case errors.Is(err, pgadvisory.ErrUnlockFalse):
-		return reasonAdvisoryUnlockFalse
-	case errors.Is(err, pgadvisory.ErrUnlockFailed):
-		return reasonAdvisoryUnlockFailed
-	case errors.Is(err, pgadvisory.ErrCleanupBudgetExhausted):
-		return reasonAdvisoryCleanupBudgetExhausted
-	case errors.Is(err, pgadvisory.ErrCloseFailed):
-		return reasonAdvisoryConnectionCloseFailed
+	}
+	if reason := operationReason(err); reason != "" {
+		return reason
+	}
+	if reason := cleanupErrorReason(err); reason != "" {
+		return reason
+	}
+	if typedPostgres(err) {
+		return reasonPostgresUnavailable
+	}
+	return ""
+}
+
+// operationReason выбирает категорию самой операции: захвата блокировок,
+// доменного шага или хранилища. Эти причины первичны по отношению к cleanup и
+// проверяются до его sentinel-ошибок.
+func operationReason(err error) string {
+	switch {
+	case errors.Is(err, errPermanentData):
+		return reasonDataInconsistency
+	case errors.Is(err, errIncompleteWork):
+		return reasonPartialFailure
+	case errors.Is(err, errStorageUnavailable):
+		return reasonS3Unavailable
 	case errors.Is(err, errPostgresUnavailable):
 		return reasonPostgresUnavailable
 	case errors.Is(err, pgadvisory.ErrNoKeys), errors.Is(err, pgadvisory.ErrDuplicateKey),
@@ -275,14 +294,25 @@ func reasonFromError(err error) string {
 		return reasonAdvisoryAcquireFailed
 	case errors.Is(err, errLockManagement):
 		return reasonAdvisoryAcquireUnknown
-	case errors.Is(err, errIncompleteWork):
-		return reasonPartialFailure
-	case errors.Is(err, errPermanentData):
-		return reasonDataInconsistency
-	case errors.Is(err, errStorageUnavailable):
-		return reasonS3Unavailable
-	case typedPostgres(err):
-		return reasonPostgresUnavailable
+	default:
+		return ""
+	}
+}
+
+// cleanupErrorReason выбирает категорию cleanup только при отсутствии
+// первичной причины операции. Порядок отражает утверждённую первичность:
+// unlock остаётся важнее исчерпания бюджета, а Close не заменяет ни то, ни
+// другое (design §9.3.8.5).
+func cleanupErrorReason(err error) string {
+	switch {
+	case errors.Is(err, pgadvisory.ErrUnlockFalse):
+		return reasonAdvisoryUnlockFalse
+	case errors.Is(err, pgadvisory.ErrUnlockFailed):
+		return reasonAdvisoryUnlockFailed
+	case errors.Is(err, pgadvisory.ErrCleanupBudgetExhausted):
+		return reasonAdvisoryCleanupBudgetExhausted
+	case errors.Is(err, pgadvisory.ErrCloseFailed):
+		return reasonAdvisoryConnectionCloseFailed
 	default:
 		return ""
 	}
