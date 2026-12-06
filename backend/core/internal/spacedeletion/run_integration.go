@@ -26,6 +26,7 @@ func (s *Service) RunWithManagedTimers(ctx context.Context, logger *slog.Logger,
 	timers ManagedRunTimers,
 ) {
 	if ctx.Err() != nil {
+		logPurgeSchedulerStopped(logger)
 		return
 	}
 	s.runLoop(ctx, logger, managedTimersAdapter{timers},

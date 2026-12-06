@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"errors"
-	"log/slog"
 	"net/http"
 	"time"
 
@@ -126,11 +125,10 @@ func (h deletionHandlers) status(w http.ResponseWriter, r *http.Request) {
 
 	// Сбой проверки не мешает чтению состояния: переход повторит планировщик,
 	// а срок очистки — «не ранее», поэтому задержка контракт не нарушает.
+	// Диагностическая запись здесь удалена: HTTP-слой не может доказать
+	// безопасную категорию причины и не выводит сырые ошибки (design §10.3).
 	if _, err := h.deps.Deletion.Service.CheckDue(r.Context(), principal.SpaceID); err != nil {
-		if h.deps.Logger != nil {
-			h.deps.Logger.Warn("проверка срока очистки не выполнена",
-				slog.String("error", err.Error()))
-		}
+		// Намеренно без записи: см. комментарий выше.
 	}
 
 	deletion, err := h.deps.Deletion.Service.Status(r.Context(), spacedeletion.Actor{
@@ -171,8 +169,10 @@ func (h deletionHandlers) writeServiceError(w http.ResponseWriter, err error, me
 		writeError(w, http.StatusConflict, "deletion_irreversible",
 			"очистка уже началась, отмена невозможна")
 	default:
+		// Ошибка операции может содержать внутренние детали, поэтому в журнал
+		// попадает только неизменённое общее сообщение обработчика.
 		if h.deps.Logger != nil {
-			h.deps.Logger.Error(message, slog.String("error", err.Error()))
+			h.deps.Logger.Error(message)
 		}
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "сервис временно недоступен")
 	}

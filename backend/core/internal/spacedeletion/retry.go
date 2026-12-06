@@ -11,10 +11,6 @@ const (
 	retryDelaySecond = 30 * time.Second
 	retryDelayThird  = 60 * time.Second
 	maxRetryAttempts = 3
-
-	// retryExhaustedEvent — событие исчерпания бюджета ускоренных повторов.
-	retryExhaustedEvent = "space_purge_retry_exhausted"
-	logComponent        = "spacedeletion"
 )
 
 // retryDelay возвращает задержку перед попыткой 1..3; 0 — повтор запрещён.
@@ -61,40 +57,6 @@ func cleanPass(result PassResult) bool {
 		return false
 	}
 	return result.Outcome == OutcomeNoWork || result.Outcome == OutcomeSucceeded
-}
-
-// safeRetryReason возвращает закрытую категорию причины без сырого текста ошибки.
-func safeRetryReason(result PassResult) string {
-	switch result.Outcome {
-	case OutcomeSkippedPurgeLock:
-		return "purge_lock_busy"
-	case OutcomeSkippedReconcileLock:
-		return "reconcile_lock_busy"
-	case OutcomeTimeout:
-		return "pass_timeout"
-	case OutcomePartial, OutcomeRetryableFailure:
-		if result.CleanupReason != "" {
-			return result.CleanupReason
-		}
-		return "partial_failure"
-	default:
-		return "partial_failure"
-	}
-}
-
-func logRetryExhausted(logger *slog.Logger, attempts int, reason string) {
-	if logger == nil {
-		return
-	}
-	attrs := []any{
-		"event", retryExhaustedEvent,
-		"component", logComponent,
-		"attempts", attempts,
-	}
-	if reason != "" {
-		attrs = append(attrs, "reason", reason)
-	}
-	logger.Warn("бюджет ускоренных повторов очистки исчерпан", attrs...)
 }
 
 // runTimers — тестовая граница времени цикла Run: production использует один
@@ -161,6 +123,12 @@ func (s *Service) runLoop(ctx context.Context, logger *slog.Logger,
 	timers runTimers, pass runPassFunc,
 ) {
 	defer timers.stop()
+	defer func() {
+		// Одно событие на завершение Run, а не на проход.
+		if ctx.Err() != nil {
+			logPurgeSchedulerStopped(logger)
+		}
+	}()
 
 	budget := retryBudget{}
 	backoff := false
@@ -179,7 +147,6 @@ func (s *Service) runLoop(ctx context.Context, logger *slog.Logger,
 		drainWake(s.wake)
 
 		result := pass(ctx, next.trigger, next.attempt)
-		s.logPassResult(logger, result)
 
 		if result.Outcome == OutcomeCancelled || ctx.Err() != nil {
 			return
@@ -192,13 +159,17 @@ func (s *Service) runLoop(ctx context.Context, logger *slog.Logger,
 			backoff = false
 		case result.Retryable():
 			if budget.canSchedule() {
-				timers.armRetry(retryDelay(budget.used + 1))
+				attempt := budget.used + 1
+				delay := retryDelay(attempt)
+				timers.armRetry(delay)
+				// Событие пишется после фактического взведения таймера.
+				logPurgeRetryScheduled(logger, attempt, delay, result)
 				backoff = true
 				break
 			}
 			if !budget.exhausted {
 				budget.exhausted = true
-				logRetryExhausted(logger, budget.used, safeRetryReason(result))
+				logPurgeRetryExhausted(logger, budget.used, result)
 			}
 			timers.stopRetry()
 			backoff = false
@@ -314,20 +285,5 @@ func drainTicks(ch <-chan time.Time) {
 
 func drainWake(ch chan struct{}) {
 	for wakeReadyNow(ch) {
-	}
-}
-
-// logPassResult сохраняет существующие сообщения о проходе; отдельный
-// контракт событий не вводится.
-func (s *Service) logPassResult(logger *slog.Logger, result PassResult) {
-	if logger == nil {
-		return
-	}
-	if err := result.ResultError(); err != nil {
-		logWarn(logger, "проход очистки пространств не выполнен", err)
-		return
-	}
-	if result.Purged > 0 {
-		logger.Info("пространства очищены", "count", result.Purged)
 	}
 }

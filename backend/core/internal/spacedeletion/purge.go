@@ -27,6 +27,9 @@ type ObjectStore interface {
 // проход не начинается.
 func (s *Service) Run(ctx context.Context, logger *slog.Logger) {
 	if ctx.Err() != nil {
+		// Отмена до входа в цикл — тоже завершение Run: событие остановки
+		// пишется ровно один раз, как и на обычном пути.
+		logPurgeSchedulerStopped(logger)
 		return
 	}
 	timers := newRealRunTimers(s.options.Interval)
@@ -51,13 +54,14 @@ func (s *Service) ProcessPass(ctx context.Context) PassResult {
 }
 
 // processPass — единственная реализация прохода. Оба публичных пути вызывают
-// её и различаются только обёрткой результата; logger сохраняет существующее
-// совместимое логирование и не является новым диагностическим контрактом.
+// её и различаются только обёрткой результата. Диагностические события тоже
+// пишутся здесь: это исключает дублирование между Run, ProcessPass и ProcessDue.
 func (s *Service) processPass(ctx context.Context, trigger Trigger, attempt int,
 	logger *slog.Logger,
 ) (res PassResult) {
 	started := time.Now()
 	facts := passFacts{trigger: trigger, attempt: attempt}
+	logPurgePassStarted(logger, trigger, attempt)
 
 	var (
 		release func() LockReport
@@ -69,6 +73,9 @@ func (s *Service) processPass(ctx context.Context, trigger Trigger, attempt int,
 		facts.parentErr = ctx.Err()
 		facts.duration = time.Since(started)
 		res = facts.result()
+		// Терминальное событие пишется после освобождения advisory-блокировок:
+		// потенциально блокирующий вывод не удерживает соединение Guard.
+		logPurgePassTerminal(logger, res)
 	}()
 
 	if !s.passReady() {
@@ -117,16 +124,12 @@ func (s *Service) processPass(ctx context.Context, trigger Trigger, attempt int,
 	for _, spaceID := range dueIDs {
 		began, err := s.transitionSpace(passCtx, spaceID)
 		if err != nil {
-			logWarn(logger, "переход в purging не выполнен", err)
 			recordSpaceError(spaceID, err)
 			continue
 		}
 		if began {
 			facts.transitioned++
 			transitioned[spaceID] = struct{}{}
-			if logger != nil {
-				logger.Info("пространство переведено в purging", "space_id", spaceID)
-			}
 		}
 	}
 
@@ -139,16 +142,12 @@ func (s *Service) processPass(ctx context.Context, trigger Trigger, attempt int,
 	for _, spaceID := range purgingIDs {
 		done, err := s.purgeSpaceStep(passCtx, spaceID)
 		if err != nil {
-			logWarn(logger, "очистка пространства не завершена", err)
 			recordSpaceError(spaceID, err)
 			continue
 		}
 		completed[spaceID] = struct{}{}
 		if done {
 			facts.purged++
-			if logger != nil {
-				logger.Info("пространство очищено", "space_id", spaceID)
-			}
 		}
 	}
 
@@ -838,13 +837,6 @@ func validObjectKey(key, prefix string, allowed map[string]struct{}) bool {
 		}
 	}
 	return true
-}
-
-func logWarn(logger *slog.Logger, message string, err error) {
-	if logger == nil || err == nil {
-		return
-	}
-	logger.Warn(message, "error", err.Error())
 }
 
 var _ ObjectStore = (*storage.Client)(nil)

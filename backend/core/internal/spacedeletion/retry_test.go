@@ -385,7 +385,7 @@ func TestRunRetryExhaustionScenario(t *testing.T) {
 			if err := json.Unmarshal([]byte(line), &record); err != nil {
 				t.Fatalf("запись журнала не разобрана: %v", err)
 			}
-			if record["event"] == retryExhaustedEvent {
+			if record["event"] == string(purgeEventRetryExhausted) {
 				events = append(events, record)
 			}
 		}
@@ -438,8 +438,8 @@ func TestRunRetryExhaustionScenario(t *testing.T) {
 	if got := events[0]["attempts"]; got != float64(maxRetryAttempts) {
 		t.Fatalf("attempts = %v, ожидалось %d", got, maxRetryAttempts)
 	}
-	if got := events[0]["component"]; got != logComponent {
-		t.Fatalf("component = %v, ожидалось %q", got, logComponent)
+	if got := events[0]["component"]; got != purgeComponent {
+		t.Fatalf("component = %v, ожидалось %q", got, purgeComponent)
 	}
 	if reason, ok := events[0]["reason"].(string); !ok || reason == "" {
 		t.Fatalf("reason = %v, ожидалась безопасная непустая категория", events[0]["reason"])
@@ -537,29 +537,6 @@ func TestRetryTimeCalculations(t *testing.T) {
 	if got := time.Duration(maxRetryAttempts)*pass + backoff +
 		time.Duration(maxRetryAttempts)*cleanup; got != 477*time.Second {
 		t.Fatalf("дополнительная серия с тремя cleanup = %s, ожидалось 7m57s", got)
-	}
-}
-
-func TestSafeRetryReason(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		result PassResult
-		want   string
-	}{
-		{PassResult{Outcome: OutcomeSkippedPurgeLock}, "purge_lock_busy"},
-		{PassResult{Outcome: OutcomeSkippedReconcileLock}, "reconcile_lock_busy"},
-		{PassResult{Outcome: OutcomeTimeout}, "pass_timeout"},
-		{PassResult{Outcome: OutcomePartial}, "partial_failure"},
-		{PassResult{Outcome: OutcomeRetryableFailure}, "partial_failure"},
-		{PassResult{Outcome: OutcomeRetryableFailure, CleanupReason: "advisory_unlock_failed"},
-			"advisory_unlock_failed"},
-	}
-	for _, test := range cases {
-		if got := safeRetryReason(test.result); got != test.want {
-			t.Fatalf("safeRetryReason(%s) = %q, ожидалось %q",
-				test.result.Outcome, got, test.want)
-		}
 	}
 }
 
@@ -887,8 +864,8 @@ func TestRunExhaustionEventOnce(t *testing.T) {
 	h.timers.fireTick()
 	h.nextCall()
 
-	if got := strings.Count(logs.String(), retryExhaustedEvent); got != 1 {
-		t.Fatalf("событий %s = %d, ожидалось 1: %s", retryExhaustedEvent, got, logs.String())
+	if got := strings.Count(logs.String(), string(purgeEventRetryExhausted)); got != 1 {
+		t.Fatalf("событий %s = %d, ожидалось 1: %s", string(purgeEventRetryExhausted), got, logs.String())
 	}
 	if !strings.Contains(logs.String(), `"attempts":3`) {
 		t.Fatalf("событие не содержит attempts=3: %s", logs.String())
@@ -922,7 +899,7 @@ func TestRunPermanentFailureHasNoExhaustionEvent(t *testing.T) {
 	}
 	h.expectNoArm()
 
-	if strings.Contains(logs.String(), retryExhaustedEvent) {
+	if strings.Contains(logs.String(), string(purgeEventRetryExhausted)) {
 		t.Fatalf("permanent_failure не должен писать событие исчерпания: %s", logs.String())
 	}
 }

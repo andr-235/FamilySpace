@@ -262,7 +262,7 @@ func TestProcessDueResidualCheckErrorNotMaskedByClose(t *testing.T) {
 	}
 
 	var logged bytes.Buffer
-	logWarn(slog.New(slog.NewTextHandler(&logged, nil)), "проход не выполнен", err)
+	logSafe(slog.New(slog.NewTextHandler(&logged, nil)), "проход не выполнен", accountpurgeReason(err))
 	if strings.Contains(logged.String(), secret) {
 		t.Fatalf("журнал содержит синтетический секрет %q: %s", secret, logged.String())
 	}
@@ -559,7 +559,7 @@ func TestProcessDueCleanupErrorTextStaysSafe(t *testing.T) {
 	}
 
 	var logged bytes.Buffer
-	logWarn(slog.New(slog.NewTextHandler(&logged, nil)), "проход не выполнен", err)
+	logSafe(slog.New(slog.NewTextHandler(&logged, nil)), "проход не выполнен", accountpurgeReason(err))
 	for _, marker := range []string{"synthetic-secret", "token@db", "object_key"} {
 		if strings.Contains(logged.String(), marker) {
 			t.Fatalf("журнал содержит синтетический секрет %q: %s", marker, logged.String())
@@ -597,7 +597,7 @@ func TestProcessDueSyntheticSecretsStayHidden(t *testing.T) {
 	}
 
 	var logged bytes.Buffer
-	logWarn(slog.New(slog.NewTextHandler(&logged, nil)), "проход не выполнен", err)
+	logSafe(slog.New(slog.NewTextHandler(&logged, nil)), "проход не выполнен", accountpurgeReason(err))
 	for _, marker := range []string{"synthetic-secret", "token@db", "account_id", "object_key"} {
 		if strings.Contains(logged.String(), marker) {
 			t.Fatalf("журнал содержит синтетический секрет %q: %s", marker, logged.String())

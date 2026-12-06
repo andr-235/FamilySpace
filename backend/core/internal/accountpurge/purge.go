@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/andr-235/familyspace/core/internal/pgadvisory"
 	"github.com/andr-235/familyspace/core/internal/storage"
 )
 
@@ -153,7 +154,7 @@ func (s *Service) Run(ctx context.Context, logger *slog.Logger) {
 	pass := func() {
 		purged, err := s.ProcessDue(ctx, logger)
 		if err != nil {
-			logWarn(logger, "проход очистки аккаунтов не выполнен", err)
+			logSafe(logger, "проход очистки аккаунтов не выполнен", accountpurgeReason(err))
 			return
 		}
 		if purged > 0 && logger != nil {
@@ -226,7 +227,8 @@ func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (purged i
 	for _, accountID := range dueIDs {
 		removed, purgeErr := s.purgeAccount(ctx, accountID)
 		if purgeErr != nil {
-			logWarn(logger, "очистка аккаунта не завершена", purgeErr)
+			// Идентификатор аккаунта и текст ошибки не журналируются:
+			// сводка прохода с безопасной категорией пишется в Run.
 			if err == nil {
 				err = purgeErr
 			}
@@ -234,9 +236,6 @@ func (s *Service) ProcessDue(ctx context.Context, logger *slog.Logger) (purged i
 		}
 		if removed {
 			purged++
-			if logger != nil {
-				logger.Info("аккаунт очищен", "account_id", accountID)
-			}
 		}
 	}
 	return purged, err
@@ -579,11 +578,40 @@ func validObjectKey(key, prefix, accountID string) bool {
 	return true
 }
 
-func logWarn(logger *slog.Logger, message string, err error) {
-	if logger == nil || err == nil {
+// logSafe пишет причину безопасной категорией: текст ошибки и идентификаторы
+// аккаунтов в журнал не попадают. Пустая категория не превращается в пустое
+// поле.
+func logSafe(logger *slog.Logger, message, reason string) {
+	if logger == nil || reason == "" {
 		return
 	}
-	logger.Warn(message, "error", err.Error())
+	logger.Warn(message, "reason", reason)
+}
+
+// accountpurgeReason переводит ошибку прохода в закрытую безопасную категорию
+// design §10.2 по типизированным признакам. Новая система событий для
+// accountpurge не вводится: сохраняется прежнее сообщение с полем reason.
+func accountpurgeReason(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.Canceled):
+		return "context_cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "pass_timeout"
+	case errors.Is(err, pgadvisory.ErrUnlockFalse):
+		return "advisory_unlock_false"
+	case errors.Is(err, pgadvisory.ErrUnlockFailed):
+		return "advisory_unlock_failed"
+	case errors.Is(err, pgadvisory.ErrCleanupBudgetExhausted):
+		return "advisory_cleanup_budget_exhausted"
+	case errors.Is(err, pgadvisory.ErrCloseFailed):
+		return "advisory_connection_close_failed"
+	case errors.Is(err, errLockManagement):
+		return "advisory_acquire_unknown"
+	default:
+		return "partial_failure"
+	}
 }
 
 func unavailable(err error) error {

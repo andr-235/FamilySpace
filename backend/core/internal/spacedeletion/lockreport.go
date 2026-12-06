@@ -283,7 +283,9 @@ func acquireFailureError(ctx context.Context, result pgadvisory.AcquireResult,
 	case ctx.Err() != nil:
 		base = unavailable(ctx.Err())
 	case result.Reason == pgadvisory.ReasonPostgresUnavailable:
-		base = unavailable(result.Err)
+		// Структурная причина важнее формы ошибки: закрытый пул может не дать
+		// pgx-ошибку, но остаётся недоступностью PostgreSQL для категории reason.
+		base = fmt.Errorf("%w: %w", unavailable(result.Err), errPostgresUnavailable)
 	default:
 		err := result.Err
 		if err == nil {

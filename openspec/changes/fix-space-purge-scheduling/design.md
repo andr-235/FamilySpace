@@ -1406,7 +1406,7 @@ cleanupDeadline = cleanupStart + remainingBudget
 - `scheduler_stopped` пишется один раз на `Run`, а не на проход.
 - Несколько событий одного прохода допустимы только в этой комбинации; дублирование терминального события запрещено.
 - Неприменимые поля опускаются, а не заполняются нулями или пустыми строками.
-- Допустимые поля: `event`, `component` (`spacedeletion`), `outcome`, `reason`, `trigger`, `attempt`, `delay_ms`, `duration_ms`, `purged`, `failed`, `transitioned`.
+- Допустимые поля: `event`, `component` (`spacedeletion`), `outcome`, `reason`, `trigger`, `attempt`, `delay_ms`, `duration_ms`, `purged`, `failed`, `transitioned`; `attempts` допустим только для `space_purge_retry_exhausted`.
 - Запрещены: `space_id`, `account_id`, `membership_id`, `object_key`, `export_token`, DSN, S3 credentials, содержимое экспортов и публикаций, персональные данные, сырой текст инфраструктурной ошибки.
 - Новые события не заменяют и не дублируют существующие сообщения о запуске/остановке сервиса и HTTP-запросах.
 

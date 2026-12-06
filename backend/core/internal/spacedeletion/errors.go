@@ -26,6 +26,13 @@ var (
 	// результат захвата. Освобождение ключей сообщает о себе отдельными
 	// sentinel-причинами pgadvisory, сохраняемыми через errors.Is.
 	errLockManagement = errors.New("ошибка управления advisory-блокировками")
+	// errStorageUnavailable — типизированный маркер отказа S3: позволяет
+	// выбрать безопасную категорию s3_unavailable без анализа текста ошибки.
+	errStorageUnavailable = errors.New("хранилище S3 недоступно")
+	// errPostgresUnavailable — маркер фактического отказа пула. Структурная
+	// причина захвата важнее формы ошибки: закрытый пул не всегда даёт pgx-
+	// ошибку, но остаётся недоступностью PostgreSQL.
+	errPostgresUnavailable = errors.New("PostgreSQL недоступен")
 )
 
 // failureClass — внутренняя классификация ошибки. Она не является Outcome:
@@ -148,7 +155,10 @@ func (e *safeCause) Error() string { return e.message }
 func (e *safeCause) Unwrap() error { return e.cause }
 
 func storageUnavailable(cause error, message string) error {
-	return fmt.Errorf("%w: %w", ErrUnavailable, &safeCause{message: message, cause: cause})
+	return fmt.Errorf("%w: %w", ErrUnavailable, &safeCause{
+		message: message,
+		cause:   fmt.Errorf("%w: %w", errStorageUnavailable, cause),
+	})
 }
 
 // postgresUnavailable оборачивает ошибку PostgreSQL, сохраняя исходный тип для
