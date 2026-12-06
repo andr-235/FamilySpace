@@ -18,6 +18,26 @@ import (
 
 const harnessWatchdog = 5 * time.Second
 
+// logBuffer — потокобезопасный приёмник журнала: цикл Run пишет из своей
+// горутины, а тест читает записи параллельно, поэтому bytes.Buffer без
+// синхронизации здесь даёт гонку под -race.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type fakeRunTimers struct {
 	t       *testing.T
 	mu      sync.Mutex
@@ -80,6 +100,11 @@ func (f *fakeRunTimers) fireRetry() {
 	}
 	f.retryC <- time.Time{}
 }
+
+// injectRetry доставляет событие повтора независимо от состояния таймера:
+// после отмены цикл мог уже снять таймер, а проверить приоритет ctx.Done над
+// готовым retry всё равно нужно.
+func (f *fakeRunTimers) injectRetry() { f.retryC <- time.Time{} }
 
 func (f *fakeRunTimers) fireTick() { f.tickC <- time.Time{} }
 
@@ -298,7 +323,7 @@ func TestRunRetryExhaustionScenario(t *testing.T) {
 		},
 	}
 
-	var logs bytes.Buffer
+	var logs logBuffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	service := acquiredService(pgadvisory.ReleaseReport{OK: true}, steps, 0)
 	timers := newFakeRunTimers(t)
@@ -799,7 +824,7 @@ func TestRunCancellationHasPriority(t *testing.T) {
 	h.nextArm()
 
 	h.cancel()
-	h.timers.fireRetry()
+	h.timers.injectRetry()
 	h.waitDone()
 
 	if !h.timers.isStopped() {
@@ -844,7 +869,7 @@ func TestRunHasNoParallelPasses(t *testing.T) {
 func TestRunExhaustionEventOnce(t *testing.T) {
 	t.Parallel()
 
-	var logs bytes.Buffer
+	var logs logBuffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 
 	h := startLoop(t, logger, func(loopCall) PassResult { return retryableResult() })
@@ -878,7 +903,7 @@ func TestRunExhaustionEventOnce(t *testing.T) {
 func TestRunPermanentFailureHasNoExhaustionEvent(t *testing.T) {
 	t.Parallel()
 
-	var logs bytes.Buffer
+	var logs logBuffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 
 	h := startLoop(t, logger, func(call loopCall) PassResult {
