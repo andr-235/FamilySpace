@@ -145,6 +145,12 @@ type Service struct {
 	now     func() time.Time
 	options Options
 
+	// wake — локальный неблокирующий сигнал планировщику о новом durable-
+	// переходе в purging. Ёмкость 1 объединяет повторные сигналы; канал
+	// создаётся в конструкторе и не закрывается, поэтому отправитель не
+	// может заблокироваться или запаниковать на закрытом канале.
+	wake chan struct{}
+
 	// acquireGuard — тестовая граница захвата advisory-блокировок. В
 	// production используется pgadvisory.Acquire через acquireGuardDefault.
 	// Возвращаемая функция освобождения соответствует терминальному
@@ -175,7 +181,25 @@ func NewWithOptions(pool *pgxpool.Pool, objects ObjectStore, now func() time.Tim
 	if now == nil {
 		now = time.Now
 	}
-	return &Service{pool: pool, objects: objects, now: now, options: options.normalized()}
+	return &Service{
+		pool:    pool,
+		objects: objects,
+		now:     now,
+		options: options.normalized(),
+		wake:    make(chan struct{}, 1),
+	}
+}
+
+// signalPurgeNeeded сообщает планировщику, что появилась работа по очистке.
+// Отправка неблокирующая: если сигнал уже ожидает, повторный отбрасывается.
+// Метод не принимает контекст и не создаёт горутин; условие отправки —
+// подтверждённый COMMIT и освобождение advisory-блокировок — определяет
+// вызывающая сторона.
+func (s *Service) signalPurgeNeeded() {
+	select {
+	case s.wake <- struct{}{}:
+	default: // сигнал уже ожидает; повторный не нужен
+	}
 }
 
 // Now возвращает текущее время сервиса в UTC с точностью PostgreSQL.
