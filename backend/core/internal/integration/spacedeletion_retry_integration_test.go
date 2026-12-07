@@ -23,6 +23,8 @@ const (
 	integrationNoArmWindow   = 500 * time.Millisecond
 	retryExhaustedEventName  = "space_purge_retry_exhausted"
 	passFinishedEventName    = "space_purge_pass_finished"
+	passSkippedEventName     = "space_purge_pass_skipped"
+	passIncompleteEventName  = "space_purge_incomplete"
 	passStartedEventName     = "space_purge_pass_started"
 )
 
@@ -276,10 +278,74 @@ func waitEventRecords(t *testing.T, logs *syncBuffer, event string, want int) []
 	}
 }
 
-// waitLogEventCount ждёт появления нужного числа записей события.
-func waitLogEventCount(t *testing.T, logs *syncBuffer, event string, want int) {
-	t.Helper()
-	waitEventRecords(t, logs, event, want)
+// terminalBarrierState — общее состояние обработчика и его производных
+// (WithAttrs/WithGroup): барьер срабатывает ровно один раз на первый
+// терминальный проход.
+type terminalBarrierState struct {
+	reached chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+// terminalBarrierHandler останавливает горутину Run внутри терминального
+// события первого прохода. К этому моменту processPass уже освободил
+// advisory-блокировки (defer сначала вызывает release, затем пишет событие),
+// но ещё не вернул результат в цикл. Это позволяет детерминированно проверить
+// durable-состояние, пока предыдущий проход удерживается барьером.
+type terminalBarrierHandler struct {
+	next  slog.Handler
+	state *terminalBarrierState
+}
+
+func newTerminalBarrierHandler(next slog.Handler) *terminalBarrierHandler {
+	return &terminalBarrierHandler{
+		next: next,
+		state: &terminalBarrierState{
+			reached: make(chan struct{}),
+			release: make(chan struct{}),
+		},
+	}
+}
+
+func isTerminalPurgeRecord(record slog.Record) bool {
+	terminal := false
+	record.Attrs(func(attr slog.Attr) bool {
+		if attr.Key != "event" {
+			return true
+		}
+		switch attr.Value.String() {
+		case passFinishedEventName, passSkippedEventName, passIncompleteEventName:
+			terminal = true
+		}
+		return false
+	})
+	return terminal
+}
+
+func (h *terminalBarrierHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h *terminalBarrierHandler) Handle(ctx context.Context, record slog.Record) error {
+	if isTerminalPurgeRecord(record) {
+		blocked := false
+		h.state.once.Do(func() {
+			blocked = true
+			close(h.state.reached)
+		})
+		if blocked {
+			<-h.state.release
+		}
+	}
+	return h.next.Handle(ctx, record)
+}
+
+func (h *terminalBarrierHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &terminalBarrierHandler{next: h.next.WithAttrs(attrs), state: h.state}
+}
+
+func (h *terminalBarrierHandler) WithGroup(name string) slog.Handler {
+	return &terminalBarrierHandler{next: h.next.WithGroup(name), state: h.state}
 }
 
 // TestSpacePurgeRunConsumesWakeAfterDurableTransition проверяет потребителя
@@ -302,7 +368,8 @@ func TestSpacePurgeRunConsumesWakeAfterDurableTransition(t *testing.T) {
 
 	timers := newManagedRunTimers()
 	var logs syncBuffer
-	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	barrier := newTerminalBarrierHandler(slog.NewJSONHandler(&logs, nil))
+	logger := slog.New(barrier)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -319,17 +386,35 @@ func TestSpacePurgeRunConsumesWakeAfterDurableTransition(t *testing.T) {
 	}
 	t.Cleanup(stop)
 
-	// Стартовый проход завершается до появления durable-работы. Тик не
-	// отправляется, поэтому следующим источником прохода может быть только
-	// Wake от CheckDue; второй pass_finished доказывает его потребление без
-	// промежуточного чтения канала.
-	waitLogEventCount(t, &logs, passFinishedEventName, 1)
+	var releaseOnce sync.Once
+	releaseBarrier := func() {
+		releaseOnce.Do(func() { close(barrier.state.release) })
+	}
+	// Cleanup зарегистрирован после stop, поэтому при аварийном завершении
+	// сначала освобождает барьер, а затем останавливает цикл Run.
+	t.Cleanup(releaseBarrier)
+
+	// Стартовый проход удерживается барьером на терминальном событии. К этому
+	// моменту deferred release() уже освободил advisory-блокировки, но
+	// processPass ещё не вернулся в цикл Run. Тик не отправляется, поэтому
+	// следующим источником прохода может быть только Wake от CheckDue.
+	select {
+	case <-barrier.state.reached:
+	case <-time.After(integrationRetryWatchdog):
+		t.Fatal("стартовый проход не достиг терминального барьера")
+	}
+	if got := len(eventRecords(parsePurgeLogRecords(t, &logs), passStartedEventName)); got != 1 {
+		t.Fatalf("до освобождения барьера начато проходов %d, ожидался 1", got)
+	}
 
 	if response := env.startDeletionAs(t, env.client, csrfToken, setupTestPassword); response.Status != http.StatusOK {
 		t.Fatalf("запуск удаления вернул %d: %s", response.Status, response.string(t))
 	}
 	env.forceDeletionDue(t, spaceID)
 
+	// Production CheckDue выполняется, пока предыдущий проход удерживается
+	// барьером. Успешный захват advisory-блокировок доказывает, что release()
+	// уже выполнен; durable-переход обязан быть виден сразу.
 	transitioned, err := env.deletions.CheckDue(testContext(t), spaceID)
 	if err != nil {
 		t.Fatalf("CheckDue вернул ошибку: %v", err)
@@ -348,10 +433,19 @@ func TestSpacePurgeRunConsumesWakeAfterDurableTransition(t *testing.T) {
 		t.Fatalf("событий space_purge_started = %d, ожидалось 1", got)
 	}
 
-	// Освобождение advisory-блокировок доказывается самим вторым проходом:
-	// если CheckDue оставил бы PurgeLockKey занятым, проход завершился бы
-	// pass_skipped, а не очисткой. Прямая проба ключей здесь гонялась бы с
-	// разбуженным проходом и была бы недетерминированной.
+	// Пока барьер держит первый проход, второй проход не начат и физическая
+	// очистка не выполнена: Wake ожидает возврата processPass.
+	if got := len(eventRecords(parsePurgeLogRecords(t, &logs), passStartedEventName)); got != 1 {
+		t.Fatalf("пока проход удерживается барьером, начато проходов %d, ожидался 1", got)
+	}
+	if got := env.objectCountUnder(t, env.exportPrefix); got != 1 {
+		t.Fatalf("пока проход удерживается барьером, объектов S3 %d, ожидался 1", got)
+	}
+
+	// Освобождение барьера возвращает processPass; накопленный Wake даёт
+	// второй проход, а успешная физическая очистка доказывает, что
+	// advisory-блокировки были свободны.
+	releaseBarrier()
 
 	// Второй проход запущен именно Wake с Attempt=0: тик не отправлялся,
 	// retry не взводился, а записей pass_started ровно две.
@@ -373,6 +467,11 @@ func TestSpacePurgeRunConsumesWakeAfterDurableTransition(t *testing.T) {
 	finished := waitEventRecords(t, &logs, passFinishedEventName, 2)
 	if len(finished) != 2 {
 		t.Fatalf("терминальных событий %d, ожидалось 2: %+v", len(finished), finished)
+	}
+	// Стартовый проход действительно получил advisory-блокировки и завершился
+	// no_work: значит, барьер стоит после реального release, а не после skip.
+	if finished[0]["outcome"] != "no_work" {
+		t.Fatalf("стартовый проход = outcome %v, ожидалось no_work", finished[0]["outcome"])
 	}
 	// Второй проход не пропущен из-за блокировки: он действительно очистил
 	// новое пространство, о чём свидетельствуют исход и счётчик очистки.

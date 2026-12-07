@@ -50,6 +50,16 @@ func (b *retryBudget) beginAttempt() int {
 	return b.used
 }
 
+// beginRetryAttempt — последняя граница перед расходом бюджета: отмена,
+// обнаруженная после подготовки прохода, не начинает ускоренную попытку.
+// Возвращает false, если контекст уже завершён.
+func (b *retryBudget) beginRetryAttempt(ctx context.Context) (int, bool) {
+	if ctx.Err() != nil {
+		return 0, false
+	}
+	return b.beginAttempt(), true
+}
+
 // cleanPass — единственное основание сбросить бюджет (design §5.8).
 func cleanPass(result PassResult) bool {
 	if result.CleanupFailed {
@@ -197,19 +207,16 @@ func (s *Service) runLoop(ctx context.Context, logger *slog.Logger,
 			return
 		}
 
-		// Расход бюджета — только при начале ускоренной попытки: отмена до
-		// этого места попытку не расходует (design §8.2).
 		var trigger Trigger
-		var attempt int
 		switch event {
 		case runEventStartup:
-			trigger, attempt = TriggerStartup, 0
+			trigger = TriggerStartup
 		case runEventTick:
-			trigger, attempt = TriggerTick, 0
+			trigger = TriggerTick
 		case runEventWake:
-			trigger, attempt = TriggerWake, 0
+			trigger = TriggerWake
 		case runEventRetry:
-			trigger, attempt = TriggerRetry, budget.beginAttempt()
+			trigger = TriggerRetry
 		}
 
 		// Running (design §8.1): проход синхронный, поэтому отдельного
@@ -220,6 +227,21 @@ func (s *Service) runLoop(ctx context.Context, logger *slog.Logger,
 		timers.stopRetry()
 		drainTicks(timers.tick())
 		drainWake(s.wake)
+
+		// Отмена могла прийти после выбора события и во время подготовки
+		// прохода. Для Retry проверка встроена в расход бюджета: попытка не
+		// начинается, если контекст уже завершён. Для остальных событий
+		// отмена после подготовки не запускает проход. Отмена после этой
+		// проверки классифицируется самим проходом как cancelled (design §8.2).
+		attempt := 0
+		if event == runEventRetry {
+			var ok bool
+			if attempt, ok = budget.beginRetryAttempt(ctx); !ok {
+				return
+			}
+		} else if ctx.Err() != nil {
+			return
+		}
 
 		result := pass(ctx, trigger, attempt)
 
@@ -363,7 +385,13 @@ func drainTicks(ch <-chan time.Time) {
 	}
 }
 
+// drainWake опустошает канал сигнала. Ёмкость канала равна 1, поэтому одного
+// неблокирующего чтения достаточно: дополнительные сигналы коалесцируются и
+// отбрасываются отправляющей стороной. Повторные чтения не нужны и при
+// непрерывной отправке могли бы затянуть подготовку прохода.
 func drainWake(ch chan struct{}) {
-	for wakeReadyNow(ch) {
+	select {
+	case <-ch:
+	default:
 	}
 }

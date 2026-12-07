@@ -48,6 +48,11 @@ type fakeRunTimers struct {
 	armed   bool
 	stopped bool
 	delays  []time.Duration
+
+	// stopRetryCalls и stopRetryHook позволяют тесту вмешаться в подготовку
+	// прохода между выбором события и началом прохода.
+	stopRetryCalls int
+	stopRetryHook  func(call int)
 }
 
 func newFakeRunTimers(t *testing.T) *fakeRunTimers {
@@ -81,8 +86,14 @@ func (f *fakeRunTimers) armRetry(delay time.Duration) {
 
 func (f *fakeRunTimers) stopRetry() {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.armed = false
+	f.stopRetryCalls++
+	call := f.stopRetryCalls
+	hook := f.stopRetryHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(call)
+	}
 }
 
 func (f *fakeRunTimers) stop() {
@@ -521,6 +532,24 @@ func TestRetryDelay(t *testing.T) {
 		if got := retryDelay(attempt); got != want {
 			t.Fatalf("retryDelay(%d) = %s, ожидалось %s", attempt, got, want)
 		}
+	}
+}
+
+func TestRetryBudgetBeginAttemptRequiresLiveContext(t *testing.T) {
+	t.Parallel()
+
+	live := retryBudget{}
+	if attempt, ok := live.beginRetryAttempt(context.Background()); !ok || attempt != 1 || live.used != 1 {
+		t.Fatalf("живой контекст: attempt=%d ok=%v used=%d, ожидалось 1/true/1",
+			attempt, ok, live.used)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelled := retryBudget{used: 1}
+	if attempt, ok := cancelled.beginRetryAttempt(ctx); ok || attempt != 0 || cancelled.used != 1 {
+		t.Fatalf("отменённый контекст: attempt=%d ok=%v used=%d, ожидалось 0/false/1",
+			attempt, ok, cancelled.used)
 	}
 }
 
@@ -1392,6 +1421,117 @@ func TestRunReadyTickAfterCancelDoesNotStartPass(t *testing.T) {
 	}
 	if !timers.isStopped() {
 		t.Fatal("после отмены таймер и тикер не остановлены")
+	}
+}
+
+// TestRunCancelAfterEventSelectionDoesNotStartPass проверяет, что отмена,
+// пришедшая после выбора события Retry и во время подготовки прохода, не
+// запускает второй проход. Проверка контекста стоит после подготовки и до
+// расхода retry-бюджета, поэтому попытка не начинается.
+func TestRunCancelAfterEventSelectionDoesNotStartPass(t *testing.T) {
+	t.Parallel()
+
+	timers := newFakeRunTimers(t)
+	prepared := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	// Подготовка уже выбранного Retry — третий stopRetry: первый относится к
+	// стартовому проходу, второй — к ветке waitRunEvent, возвращающей Retry.
+	timers.stopRetryHook = func(call int) {
+		if call == 3 {
+			close(prepared)
+			<-release
+		}
+	}
+
+	service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+	h := startLoopWith(t, nil, service, timers, func(call loopCall) PassResult {
+		if call.index == 1 {
+			return retryableResult()
+		}
+		return succeedResult()
+	})
+	// Cleanup зарегистрирован после cleanup харнесса: при аварийном завершении
+	// сначала освобождает барьер, затем цикл останавливается без зависания.
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	if call := h.nextCall(); call.trigger != TriggerStartup || call.attempt != 0 {
+		t.Fatalf("стартовый проход = %s/%d", call.trigger, call.attempt)
+	}
+	if delay := h.nextArm(); delay != retryDelayFirst {
+		t.Fatalf("повтор через %s, ожидалось %s", delay, retryDelayFirst)
+	}
+
+	timers.fireRetry()
+	select {
+	case <-prepared:
+	case <-time.After(harnessWatchdog):
+		t.Fatal("подготовка выбранного Retry не началась")
+	}
+
+	// Отмена приходит между выбором события и началом прохода.
+	h.cancel()
+	releaseOnce.Do(func() { close(release) })
+	h.waitDone()
+
+	if got := h.passes.Load(); got != 1 {
+		t.Fatalf("начато проходов %d, ожидался только стартовый", got)
+	}
+	if !timers.isStopped() {
+		t.Fatal("после отмены таймер и тикер не остановлены")
+	}
+}
+
+// TestDrainWakeStopsAfterOneSignal фиксирует границу drainWake: выполняется не
+// более одного чтения. Production-канал имеет ёмкость 1, поэтому этого
+// достаточно; канал большей ёмкости нужен только чтобы наблюдать лишние чтения.
+func TestDrainWakeStopsAfterOneSignal(t *testing.T) {
+	t.Parallel()
+
+	ch := make(chan struct{}, 4)
+	for i := 0; i < cap(ch); i++ {
+		ch <- struct{}{}
+	}
+	drainWake(ch)
+	if got := len(ch); got != cap(ch)-1 {
+		t.Fatalf("после drainWake в канале %d сигналов, ожидалось %d: прочитано больше одного",
+			got, cap(ch)-1)
+	}
+}
+
+// TestDrainWakeBoundedUnderContinuousSignals проверяет, что опустошение канала
+// не зависит от того, продолжает ли отправитель присылать новые сигналы:
+// одно чтение возвращает управление, а не ждёт, пока канал опустеет.
+func TestDrainWakeBoundedUnderContinuousSignals(t *testing.T) {
+	t.Parallel()
+
+	service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+	stop := make(chan struct{})
+	senderDone := make(chan struct{})
+	go func() {
+		defer close(senderDone)
+		for {
+			select {
+			case service.wake <- struct{}{}:
+			case <-stop:
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-senderDone
+	}()
+
+	drained := make(chan struct{})
+	go func() {
+		drainWake(service.wake)
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(harnessWatchdog):
+		t.Fatal("drainWake не завершился при непрерывной отправке сигналов")
 	}
 }
 
