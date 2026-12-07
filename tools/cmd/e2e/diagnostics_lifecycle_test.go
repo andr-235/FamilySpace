@@ -244,6 +244,21 @@ func TestRunDiagnosticsUnavailableArtifact(t *testing.T) {
 	}
 }
 
+func TestMetaElapsedMeasuresCollection(t *testing.T) {
+	t.Parallel()
+	result := newTestRun(t, nil, testDiagLimits(), nil)
+	if result.Err != nil {
+		t.Fatalf("runDiagnostics: %v", result.Err)
+	}
+	meta, ok := readArtifact(t, result.Dir, "meta.txt")
+	if !ok {
+		t.Fatal("meta.txt отсутствует")
+	}
+	if !strings.Contains(meta, "diagnostics_elapsed_ms=0") {
+		t.Fatalf("время сбора включает прогон: %q", meta)
+	}
+}
+
 func TestRunDiagnosticsComposition(t *testing.T) {
 	t.Parallel()
 	result := newTestRun(t, []artifactSpec{

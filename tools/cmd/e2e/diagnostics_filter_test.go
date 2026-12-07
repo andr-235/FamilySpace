@@ -234,6 +234,34 @@ func TestDiagFilterRecheckRejectsRawSecret(t *testing.T) {
 	}
 }
 
+func TestDiagFilterProseBearerNotRejected(t *testing.T) {
+	t.Parallel()
+	// Регрессия: «Bearer token» в конце строки и метка времени в следующей не
+	// должны склеиваться в ложный заголовок авторизации.
+	result := newTestRun(t, []artifactSpec{
+		{name: "storage.log", priority: 1, source: testDiagSource{data: []byte(
+			"IAM gRPC service is UNAUTHENTICATED; set key to require an admin Bearer token\n" +
+				"2026-12-07T08:55:16.131949530Z I1207 grpc_client_server.go:171 gRPC\n",
+		)}},
+	}, testDiagLimits(), nil)
+	if status := artifactStatus(result, "storage.log"); status != diagStatusSaved {
+		t.Fatalf("прозаический Bearer отклонён: %q", status)
+	}
+}
+
+func TestDiagFilterSplitBearerRejected(t *testing.T) {
+	t.Parallel()
+	result := newTestRun(t, []artifactSpec{
+		{name: "core-api.log", priority: 1, source: testDiagSource{data: []byte(
+			"prefix Bearer abc\n" +
+				"defghijklmnopqrstuvwxyz\n",
+		)}},
+	}, testDiagLimits(), nil)
+	if status := artifactStatus(result, "core-api.log"); status != diagStatusOmittedFilter {
+		t.Fatalf("разделённый Bearer не отклонён: %q", status)
+	}
+}
+
 func TestDiagFilterSQLArtifactRejected(t *testing.T) {
 	t.Parallel()
 	result := newTestRun(t, []artifactSpec{

@@ -310,6 +310,7 @@ func runDiagnostics(opts diagRunOptions) diagRunResult {
 		opts.Warn(fmt.Sprintf("ротация не удалила каталогов: %d", failed))
 	}
 
+	collectStarted := now()
 	rules := newDiagFilterRules(opts.Secrets, opts.Markers)
 	metadataTimeReserve := diagMetadataTimeReserve
 	if limits.totalBudget/4 < metadataTimeReserve {
@@ -349,7 +350,7 @@ func runDiagnostics(opts diagRunOptions) diagRunResult {
 		collector.warn(fmt.Sprintf("checks.log: %s", diagSafeWarn(checksResult.Status)))
 	}
 
-	metaData := buildMeta(opts, runID, limits, results, now().Sub(started))
+	metaData := buildMeta(opts, runID, limits, results, now().Sub(collectStarted))
 	metaResult := collector.writeGenerated("meta.txt", metaData)
 	results = append(results, metaResult)
 	if collector.warn != nil && diagStatusIsOmission(metaResult.Status) {

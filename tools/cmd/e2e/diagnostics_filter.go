@@ -30,11 +30,12 @@ type diagRegexRule struct {
 // diagFilterRules применяется к каждой полной строке. Секреты сортируются по
 // длине, чтобы короткое значение не разрушало длинное до его замены.
 type diagFilterRules struct {
-	secrets      []string
-	markers      []string
-	redact       []diagRegexRule
-	forbidden    []*regexp.Regexp
-	maxSecretLen int
+	secrets          []string
+	markers          []string
+	redact           []diagRegexRule
+	forbidden        []*regexp.Regexp
+	forbiddenCompact []*regexp.Regexp
+	maxSecretLen     int
 }
 
 func newDiagFilterRules(secrets, markers []string) *diagFilterRules {
@@ -75,11 +76,12 @@ func newDiagFilterRules(secrets, markers []string) *diagFilterRules {
 		}
 	}
 	return &diagFilterRules{
-		secrets:      clean,
-		markers:      cleanMarkers,
-		redact:       diagRedactRules(),
-		forbidden:    diagForbiddenPatterns(),
-		maxSecretLen: maxLen,
+		secrets:          clean,
+		markers:          cleanMarkers,
+		redact:           diagRedactRules(),
+		forbidden:        diagForbiddenPatterns(8),
+		forbiddenCompact: diagForbiddenPatterns(20),
+		maxSecretLen:     maxLen,
 	}
 }
 
@@ -118,12 +120,15 @@ func diagRedactRules() []diagRegexRule {
 }
 
 // diagForbiddenPatterns — независимая проверка уже отфильтрованного текста.
-// Она не заменяет фильтрацию и не обещает обнаружение произвольных секретов:
-// это fail-closed контроль для известных классов данных.
-func diagForbiddenPatterns() []*regexp.Regexp {
+// Это fail-closed контроль известных классов данных, а не обнаружение любых
+// секретов. bearerMin=20 для склейки без переводов строк: иначе прозаическое
+// «Bearer token» в конце строки и метка времени в следующей дают ложное
+// совпадение и систематически отбрасывают журнал хранилища.
+func diagForbiddenPatterns(bearerMin int) []*regexp.Regexp {
+	bearerPattern := fmt.Sprintf(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{%d,}`, bearerMin)
 	return []*regexp.Regexp{
 		mustRegexp(`(?i)\b(postgres|postgresql|redis|mysql|mongodb|amqp|s3)://[^\s{][^\s]*`),
-		mustRegexp(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`),
+		mustRegexp(bearerPattern),
 		mustRegexp(`(?i)"?(authorization|cookie|set-cookie|x-csrf-token)"?\s*[:=]\s*[^\s{"]`),
 		mustRegexp(`(?i)\b(fs_csrf|fs_session)=\S{4,}`),
 		mustRegexp(`(?i)(password|passwd|pwd|secret|token|csrf[_-]?token|session|access_key|secret_key)\s*[:=]\s*["']?[^\s"',;{}]{4,}`),
@@ -171,7 +176,15 @@ func (r *diagFilterRules) containsKnown(text string) bool {
 }
 
 func (r *diagFilterRules) containsForbidden(text string) bool {
-	for _, pattern := range r.forbidden {
+	return matchAny(r.forbidden, text)
+}
+
+func (r *diagFilterRules) containsCompactForbidden(text string) bool {
+	return matchAny(r.forbiddenCompact, text)
+}
+
+func matchAny(patterns []*regexp.Regexp, text string) bool {
+	for _, pattern := range patterns {
 		if pattern.MatchString(text) {
 			return true
 		}
@@ -372,7 +385,8 @@ func verifyDiagFile(path string, rules *diagFilterRules) error {
 		if len(line) > 0 {
 			check := carry + line
 			compact := diagNewlineStripper.Replace(check)
-			if rules.containsKnown(check) || rules.containsKnown(compact) || rules.containsForbidden(compact) {
+			if rules.containsKnown(check) || rules.containsKnown(compact) ||
+				rules.containsForbidden(check) || rules.containsCompactForbidden(compact) {
 				return errDiagFilterRejected
 			}
 			keep := rules.maxSecretLen - 1
