@@ -155,13 +155,17 @@ func newMultiSpaceEnvironment(t *testing.T,
 // insertPurgingSpaceWithOwner создаёт независимое пространство в purging с
 // собственным аккаунтом и активным членством владельца. Это тестовая фикстура,
 // а не путь приложения: HTTP-настройка допускает только одно пространство.
+// Отметка purge_started_at намеренно в прошлом: часы сервиса в тестах
+// зафиксированы раньше выполнения SQL, и терминальный purged_at обязан быть
+// не раньше purge_started_at по CHECK spaces_purge_timeline_check.
 func insertPurgingSpaceWithOwner(t *testing.T, ctx context.Context, conn *pgx.Conn,
 	login string,
 ) (spaceID, accountID string) {
 	t.Helper()
 	spaceID, membershipID := insertSpaceWithOwner(t, ctx, conn, login)
 	if _, err := conn.Exec(ctx, `
-		UPDATE spaces SET state = 'purging', purge_started_at = now() WHERE id = $1`,
+		UPDATE spaces SET state = 'purging', purge_started_at = now() - interval '1 hour'
+		WHERE id = $1`,
 		spaceID); err != nil {
 		t.Fatalf("не удалось перевести тестовое пространство в purging: %v", err)
 	}
