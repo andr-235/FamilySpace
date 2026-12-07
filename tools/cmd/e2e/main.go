@@ -17,6 +17,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +33,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -64,6 +66,7 @@ type suite struct {
 	opts         options
 	base         string
 	origin       string
+	repoRoot     string
 	workDir      string
 	envFile      string
 	overrideFile string
@@ -75,6 +78,18 @@ type suite struct {
 	markers      []string
 	responses    []*response
 	exportKey    string
+
+	runStarted      time.Time
+	runErr          error
+	outCapture      *diagCapture
+	errCapture      *diagCapture
+	stdoutOutput    *diagOutput
+	stderrOutput    *diagOutput
+	outputStopped   bool
+	checkLog        []diagCheck
+	finalizeMu      sync.Mutex
+	finalized       bool
+	diagnosticsDone bool
 }
 
 type client struct {
@@ -93,6 +108,8 @@ type response struct {
 }
 
 func main() {
+	runStarted := time.Now().UTC()
+
 	opts := options{}
 	flag.StringVar(&opts.project, "project", "familyspace-e2e", "имя временного проекта Compose")
 	flag.IntVar(&opts.port, "port", 18087, "loopback-порт временного gateway")
@@ -110,6 +127,16 @@ func main() {
 		os.Exit(2)
 	}
 
+	// Перехват начинается после разбора флагов: сообщение об ошибке флагов и
+	// справка должны попасть на терминал сразу, а не остаться в pipe-буфере.
+	limits := defaultDiagLimits()
+	outCapture := newDiagCapture(int(limits.maxWorkingMemory))
+	errCapture := newDiagCapture(int(limits.maxWorkingMemory))
+	stdoutOutput := startDiagOutput(os.Stdout, outCapture)
+	stderrOutput := startDiagOutput(os.Stderr, errCapture)
+	os.Stdout = stdoutOutput.writer
+	os.Stderr = stderrOutput.writer
+
 	repo, err := filepath.Abs(opts.repo)
 	if err != nil {
 		fmt.Println("FAIL корень репозитория:", err)
@@ -119,38 +146,127 @@ func main() {
 		opts.uiScript = filepath.Join(repo, "tools", "ui", "section12.cjs")
 	}
 
-	s := &suite{opts: opts, composeFile: filepath.Join(repo, "compose.yaml")}
+	s := &suite{
+		opts:         opts,
+		composeFile:  filepath.Join(repo, "compose.yaml"),
+		repoRoot:     repo,
+		runStarted:   runStarted,
+		outCapture:   outCapture,
+		errCapture:   errCapture,
+		stdoutOutput: stdoutOutput,
+		stderrOutput: stderrOutput,
+	}
 	s.base = fmt.Sprintf("http://127.0.0.1:%d", opts.port)
 	s.origin = s.base
 
 	if err := s.prepare(); err != nil {
-		fmt.Println("FAIL подготовка изолированного проекта:", err)
+		s.runErr = err
+		fmt.Println("FAIL подготовка изолированного проекта:", s.redact(err.Error()))
+		s.finalize(1)
 		os.Exit(1)
 	}
 	code := 1
 	defer func() {
-		s.cleanup()
+		s.finalize(code)
 		os.Exit(code)
 	}()
 
 	if err := s.start(); err != nil {
-		fmt.Println("FAIL запуск изолированного проекта:", err)
+		s.runErr = err
+		fmt.Println("FAIL запуск изолированного проекта:", s.redact(err.Error()))
 		return
 	}
 	if opts.mode == "ui" {
 		if err := s.runUI(); err != nil {
-			fmt.Println("FAIL браузерный прогон:", err)
+			s.runErr = err
+			fmt.Println("FAIL браузерный прогон:", s.redact(err.Error()))
 			return
 		}
 		code = 0
 		return
 	}
 	s.run()
-	code = 0
-	if s.failed > 0 {
-		code = 1
-	}
+	code = exitCodeFor(s.failed, s.runErr)
 	fmt.Printf("\nE2E: PASS %d, FAIL %d\n", s.passed, s.failed)
+}
+
+// finalize выполняет диагностику строго до cleanup. Обе операции ограничены
+// по времени и не меняют исходный код возврата.
+func (s *suite) finalize(code int) {
+	s.finalizeMu.Lock()
+	if s.finalized {
+		s.finalizeMu.Unlock()
+		return
+	}
+	s.finalized = true
+	s.finalizeMu.Unlock()
+	s.stopOutput()
+	failed := code != 0 || diagnosticsRequired(s.failed, s.runErr)
+	finishRun(finishPlan{Failed: failed, Collect: s.collectDiagnostics, Cleanup: s.cleanup})
+}
+
+// stopOutput останавливает перехват stdout/stderr до сбора диагностики:
+// к этому моменту буферы содержат весь вывод прогона, а WARN снова виден
+// пользователю напрямую.
+func (s *suite) stopOutput() {
+	if s.outputStopped {
+		return
+	}
+	s.outputStopped = true
+	if s.stdoutOutput != nil {
+		s.stdoutOutput.stop()
+		os.Stdout = s.stdoutOutput.original
+	}
+	if s.stderrOutput != nil {
+		s.stderrOutput.stop()
+		os.Stderr = s.stderrOutput.original
+	}
+}
+
+// collectDiagnostics собирает только изолированный проект. Журналы рабочего
+// семейного пространства и его .env сюда не попадают.
+func (s *suite) collectDiagnostics() {
+	if s.diagnosticsDone {
+		return
+	}
+	s.diagnosticsDone = true
+	secrets := append([]string{}, s.secrets...)
+	secrets = append(secrets, ownerPassword, memberPassword, owner2Password)
+	if s.exportKey != "" {
+		secrets = append(secrets, s.exportKey)
+	}
+	secrets = append(secrets, readEnvSecretValues(s.envFile)...)
+	markers := append([]string{}, s.markers...)
+	markers = append(markers, ownerLogin, memberLogin, owner2Login, ownerName, memberName, owner2Name)
+
+	result := "FAIL"
+	finished := time.Now().UTC()
+	outcome := runDiagnostics(diagRunOptions{
+		RepoRoot:  s.repoRoot,
+		Project:   s.opts.project,
+		Mode:      s.opts.mode,
+		Port:      s.opts.port,
+		Keep:      s.opts.keep,
+		Result:    result,
+		Passed:    s.passed,
+		Failed:    s.failed,
+		Started:   s.runStarted,
+		Finished:  finished,
+		Secrets:   secrets,
+		Markers:   markers,
+		Checks:    s.checkLog,
+		Artifacts: s.diagnosticArtifacts(),
+		Limits:    defaultDiagLimits(),
+		Now:       time.Now,
+		Warn: func(message string) {
+			fmt.Println("WARN диагностика:", message)
+		},
+	})
+	if outcome.Err != nil {
+		fmt.Println("WARN диагностика:", diagWarnReason(outcome.Err))
+		return
+	}
+	fmt.Println("Диагностика сохранена:", outcome.Dir)
 }
 
 // prepare создаёт временный env-файл и override. Секреты генерируются заново,
@@ -222,14 +338,32 @@ func (s *suite) docker(args ...string) (string, error) {
 	return string(output), err
 }
 
-func (s *suite) compose(args ...string) (string, error) {
+func (s *suite) composeArgs(args ...string) []string {
 	full := []string{
 		"compose", "-p", s.opts.project,
 		"--env-file", s.envFile,
 		"-f", s.composeFile,
 		"-f", s.overrideFile,
 	}
-	return s.docker(append(full, args...)...)
+	return append(full, args...)
+}
+
+func (s *suite) compose(args ...string) (string, error) {
+	return s.docker(s.composeArgs(args...)...)
+}
+
+func (s *suite) composeContext(ctx context.Context, args ...string) (string, error) {
+	command := exec.CommandContext(ctx, "docker", s.composeArgs(args...)...)
+	command.WaitDelay = 2 * time.Second
+	output, err := command.CombinedOutput()
+	return string(output), err
+}
+
+func (s *suite) dockerContext(ctx context.Context, args ...string) (string, error) {
+	command := exec.CommandContext(ctx, "docker", args...)
+	command.WaitDelay = 2 * time.Second
+	output, err := command.CombinedOutput()
+	return string(output), err
 }
 
 func (s *suite) container(service string) string {
@@ -301,22 +435,40 @@ func (s *suite) cleanup() {
 		fmt.Printf("Проект %s и тома оставлены по -keep\n", s.opts.project)
 		return
 	}
-	if out, err := s.compose("down", "-v", "--remove-orphans", "--timeout", "20"); err != nil {
-		fmt.Println("WARN очистка проекта:", err, tail(out, 300))
+	if !runBounded(diagCleanupTimeout, s.cleanupProject) {
+		fmt.Println("WARN очистка проекта: таймаут")
+	}
+}
+
+func (s *suite) cleanupProject() {
+	ctx, cancel := context.WithTimeout(context.Background(), diagCleanupTimeout)
+	defer cancel()
+	if _, err := s.composeContext(ctx, "down", "-v", "--remove-orphans", "--timeout", "20"); err != nil {
+		fmt.Println("WARN очистка проекта:", diagCleanupReason(err))
 	}
 	for _, image := range []string{
 		"familyspace-core:" + imageTag,
 		"familyspace-chat:" + imageTag,
 		"familyspace-gateway:" + imageTag,
 	} {
-		_, _ = s.docker("image", "rm", image)
+		_, _ = s.dockerContext(ctx, "image", "rm", image)
 	}
 	if s.workDir != "" {
-		_ = os.RemoveAll(s.workDir)
+		if err := os.RemoveAll(s.workDir); err != nil {
+			fmt.Println("WARN очистка временного каталога: ошибка")
+		}
 	}
 }
 
+func diagCleanupReason(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "таймаут"
+	}
+	return "ошибка"
+}
+
 func (s *suite) check(name string, condition bool, detail string) {
+	s.checkLog = append(s.checkLog, diagCheck{Passed: condition, Name: name})
 	if condition {
 		s.passed++
 		fmt.Printf("PASS %s\n", name)
@@ -1103,13 +1255,14 @@ func (s *suite) mustOut(out string, err error) string {
 	return out
 }
 
-// abort печатает причину без секретов, очищает изолированный проект и
+// abort печатает причину без секретов, сохраняет диагностику до cleanup и
 // завершает прогон ненулевым кодом. os.Exit не выполняет defer, поэтому
-// очистка вызывается явно.
+// завершение вызывается явно.
 func (s *suite) abort(message string) {
+	s.runErr = errors.New("прогон прерван")
 	fmt.Println("FAIL", s.redact(message))
 	s.dumpForDebug()
-	s.cleanup()
+	s.finalize(1)
 	os.Exit(1)
 }
 
