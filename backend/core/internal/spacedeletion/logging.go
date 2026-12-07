@@ -214,7 +214,8 @@ func logPurgeRetryExhausted(logger *slog.Logger, attempts int, result PassResult
 	)
 }
 
-// logPurgeSchedulerStopped пишется один раз на завершение Run по ctx.Done.
+// logPurgeSchedulerStopped пишется один раз на завершение Run: отмена
+// контекста или исход cancelled.
 func logPurgeSchedulerStopped(logger *slog.Logger) {
 	emitPurgeEvent(logger, slog.LevelInfo, purgeEventSchedulerStopped,
 		slog.String("reason", reasonContextCancelled),

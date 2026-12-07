@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/andr-235/familyspace/core/internal/export"
+	"github.com/andr-235/familyspace/core/internal/spacedeletion"
 	"github.com/andr-235/familyspace/core/internal/storage"
 )
 
@@ -20,6 +22,8 @@ const (
 	integrationRetryWatchdog = 15 * time.Second
 	integrationNoArmWindow   = 500 * time.Millisecond
 	retryExhaustedEventName  = "space_purge_retry_exhausted"
+	passFinishedEventName    = "space_purge_pass_finished"
+	passStartedEventName     = "space_purge_pass_started"
 )
 
 // managedRunTimers повторяет контракт production-таймеров цикла Run, но
@@ -219,6 +223,175 @@ func assertPurgedRows(t *testing.T, env *setupEnvironment, spaceID string, accou
 		if count != 0 {
 			t.Fatalf("после очистки остался аккаунт %s", accountID)
 		}
+	}
+}
+
+// parsePurgeLogRecords разбирает записи JSON-журнала. Общий разбор используют
+// барьеры, которые отличаются только фильтром события.
+func parsePurgeLogRecords(t *testing.T, logs *syncBuffer) []map[string]any {
+	t.Helper()
+
+	var records []map[string]any
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("запись журнала не разобрана: %v", err)
+		}
+		records = append(records, record)
+	}
+	return records
+}
+
+// eventRecords оставляет записи указанного события.
+func eventRecords(records []map[string]any, event string) []map[string]any {
+	var matched []map[string]any
+	for _, record := range records {
+		if record["event"] == event {
+			matched = append(matched, record)
+		}
+	}
+	return matched
+}
+
+// waitEventRecords ждёт нужное число записей события и возвращает их. Это
+// детерминированный барьер: в отличие от sleep он завершает тест сразу после
+// фактической записи события.
+func waitEventRecords(t *testing.T, logs *syncBuffer, event string, want int) []map[string]any {
+	t.Helper()
+
+	deadline := time.Now().Add(integrationRetryWatchdog)
+	for {
+		records := eventRecords(parsePurgeLogRecords(t, logs), event)
+		if len(records) >= want {
+			return records
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("событий %s = %d, ожидалось %d: %s",
+				event, len(records), want, logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitLogEventCount ждёт появления нужного числа записей события.
+func waitLogEventCount(t *testing.T, logs *syncBuffer, event string, want int) {
+	t.Helper()
+	waitEventRecords(t, logs, event, want)
+}
+
+// TestSpacePurgeRunConsumesWakeAfterDurableTransition проверяет потребителя
+// сигнала раздела 6 на реальных PostgreSQL и SeaweedFS: после подтверждённого
+// COMMIT CheckDue отправляет Wake, и первый же проход production-цикла
+// очищает пространство без тика и без ручного прохода.
+func TestSpacePurgeRunConsumesWakeAfterDurableTransition(t *testing.T) {
+	env := newSetupEnvironmentWithExport(t)
+	csrfToken := env.setUpOwner(t)
+	spaceID := env.spaceID(t)
+	accountID := env.accountIDByLogin(t, setupTestLogin)
+
+	// Объект под префиксом аккаунта должен быть физически удалён очисткой;
+	// без него проверка S3 не доказывала бы удаление связанных данных.
+	orphanKey := env.exportPrefix + accountID + "/" + randomSuffix(t)
+	env.putObject(t, orphanKey, []byte("space purge wake"))
+	if got := env.objectCountUnder(t, env.exportPrefix); got != 1 {
+		t.Fatalf("объектов S3 до очистки %d, ожидался 1", got)
+	}
+
+	timers := newManagedRunTimers()
+	var logs syncBuffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.deletions.RunWithManagedTimers(ctx, logger, timers)
+	}()
+	stop := func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(integrationRetryWatchdog):
+			t.Fatal("цикл Run не завершился после отмены")
+		}
+	}
+	t.Cleanup(stop)
+
+	// Стартовый проход завершается до появления durable-работы. Тик не
+	// отправляется, поэтому следующим источником прохода может быть только
+	// Wake от CheckDue; второй pass_finished доказывает его потребление без
+	// промежуточного чтения канала.
+	waitLogEventCount(t, &logs, passFinishedEventName, 1)
+
+	if response := env.startDeletionAs(t, env.client, csrfToken, setupTestPassword); response.Status != http.StatusOK {
+		t.Fatalf("запуск удаления вернул %d: %s", response.Status, response.string(t))
+	}
+	env.forceDeletionDue(t, spaceID)
+
+	transitioned, err := env.deletions.CheckDue(testContext(t), spaceID)
+	if err != nil {
+		t.Fatalf("CheckDue вернул ошибку: %v", err)
+	}
+	if !transitioned {
+		t.Fatal("CheckDue не зафиксировал переход")
+	}
+
+	// Переход durable: строка spaces уже в purging, время начала очистки
+	// зафиксировано, аудит перехода записан той же транзакцией.
+	row := env.readSpaceDeletionByID(t, spaceID)
+	if row.State != "purging" || row.PurgeStartedAt == nil || row.PurgeEffectiveAt == nil {
+		t.Fatalf("переход не зафиксирован в PostgreSQL: %+v", row)
+	}
+	if got := env.countRowsEvent(t, "space_purge_started", spaceID); got != 1 {
+		t.Fatalf("событий space_purge_started = %d, ожидалось 1", got)
+	}
+
+	// Освобождение advisory-блокировок доказывается самим вторым проходом:
+	// если CheckDue оставил бы PurgeLockKey занятым, проход завершился бы
+	// pass_skipped, а не очисткой. Прямая проба ключей здесь гонялась бы с
+	// разбуженным проходом и была бы недетерминированной.
+
+	// Второй проход запущен именно Wake с Attempt=0: тик не отправлялся,
+	// retry не взводился, а записей pass_started ровно две.
+	records := waitEventRecords(t, &logs, passStartedEventName, 2)
+	if len(records) != 2 {
+		t.Fatalf("проходов %d, ожидалось 2 (startup и wake): %+v", len(records), records)
+	}
+	if records[0]["trigger"] != string(spacedeletion.TriggerStartup) ||
+		records[0]["attempt"] != float64(0) {
+		t.Fatalf("стартовый проход = %v/%v", records[0]["trigger"], records[0]["attempt"])
+	}
+	if records[1]["trigger"] != string(spacedeletion.TriggerWake) ||
+		records[1]["attempt"] != float64(0) {
+		t.Fatalf("второй проход = %v/%v, ожидался wake/0",
+			records[1]["trigger"], records[1]["attempt"])
+	}
+
+	waitSpaceState(t, env, spaceID, "purged")
+	finished := waitEventRecords(t, &logs, passFinishedEventName, 2)
+	if len(finished) != 2 {
+		t.Fatalf("терминальных событий %d, ожидалось 2: %+v", len(finished), finished)
+	}
+	// Второй проход не пропущен из-за блокировки: он действительно очистил
+	// новое пространство, о чём свидетельствуют исход и счётчик очистки.
+	if finished[1]["outcome"] != "succeeded" || finished[1]["purged"] != float64(1) {
+		t.Fatalf("второй проход = outcome %v, purged %v; ожидалось succeeded/1",
+			finished[1]["outcome"], finished[1]["purged"])
+	}
+
+	// Новое пространство очищено физически: терминальная строка, связанные
+	// строки PostgreSQL, аккаунт владельца и объект S3 отсутствуют.
+	assertPurgedRows(t, env, spaceID, accountID)
+	if got := env.objectCountUnder(t, env.exportPrefix); got != 0 {
+		t.Fatalf("после очистки осталось %d объектов S3", got)
+	}
+	timers.expectNoArm(t)
+
+	stop()
+	if !timers.isStopped() {
+		t.Fatal("после отмены таймер и тикер не остановлены")
 	}
 }
 

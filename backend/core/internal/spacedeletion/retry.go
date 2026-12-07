@@ -43,12 +43,11 @@ func (b *retryBudget) canSchedule() bool {
 }
 
 // beginAttempt расходует единицу бюджета в момент начала ускоренной попытки.
-func (b *retryBudget) beginAttempt() (int, bool) {
-	if !b.canSchedule() {
-		return 0, false
-	}
+// Вызывается только для события Retry в состоянии Backoff, где canSchedule
+// уже проверен при взведении таймера.
+func (b *retryBudget) beginAttempt() int {
 	b.used++
-	return b.used, true
+	return b.used
 }
 
 // cleanPass — единственное основание сбросить бюджет (design §5.8).
@@ -109,96 +108,183 @@ func (t *realRunTimers) stop() {
 	t.ticker.Stop()
 }
 
-type runTrigger struct {
-	trigger Trigger
-	attempt int
+type runPassFunc func(context.Context, Trigger, int) PassResult
+
+// runState — состояния цикла Run, которые нужно хранить между итерациями
+// (design §8.1). Running не хранится: проход синхронный, и цикл не может
+// находиться в нём между итерациями.
+type runState int
+
+const (
+	runStateIdle runState = iota
+	runStateBackoff
+	runStateExhausted
+	runStateStopped
+)
+
+// runEvent — нормализованное событие цикла с приоритетом
+// ctx.Done > retry > tick > wake (design §8.2).
+type runEvent int
+
+const (
+	runEventStartup runEvent = iota
+	runEventRetry
+	runEventTick
+	runEventWake
+)
+
+// runTransition — чистое решение по результату прохода: бюджет и таймеры
+// меняет runLoop, поэтому матрицу design §8.1 можно проверять таблично.
+type runTransition struct {
+	next         runState
+	resetBudget  bool
+	armRetry     bool
+	attempt      int
+	delay        time.Duration
+	exhausted    bool
+	logExhausted bool
 }
 
-type runPassFunc func(context.Context, Trigger, int) PassResult
+// decideRunTransition применяет правила design §8.1–§8.2 к результату прохода.
+func decideRunTransition(budget retryBudget, result PassResult) runTransition {
+	if result.Outcome == OutcomeCancelled {
+		return runTransition{next: runStateStopped}
+	}
+	if cleanPass(result) {
+		return runTransition{next: runStateIdle, resetBudget: true}
+	}
+	if !result.Retryable() {
+		// Бюджет исчерпан, но событие исчерпания не пишется.
+		return runTransition{next: runStateExhausted, exhausted: true}
+	}
+	if budget.canSchedule() {
+		attempt := budget.used + 1
+		return runTransition{
+			next:     runStateBackoff,
+			armRetry: true,
+			attempt:  attempt,
+			delay:    retryDelay(attempt),
+		}
+	}
+	// Событие исчерпания пишется только при первом переходе в Exhausted:
+	// повторные неудачные проходы бюджет не пополняют и журнал не дублируют.
+	return runTransition{
+		next: runStateExhausted, exhausted: true, logExhausted: !budget.exhausted,
+	}
+}
 
 // runLoop — единственный цикл: старт, тик, сигнал и повтор в одной горутине.
 // Перед проходом готовые события сворачиваются по приоритету
-// ctx.Done > retry > tick > wake, поэтому случайный select не меняет результат.
+// ctx.Done > retry > tick > wake, поэтому случайный select не меняет число
+// проходов, расход бюджета и исход.
 func (s *Service) runLoop(ctx context.Context, logger *slog.Logger,
 	timers runTimers, pass runPassFunc,
 ) {
-	defer timers.stop()
+	// Один defer на выход: сначала останавливаются таймеры, затем пишется
+	// событие остановки. Раздельные defer давали обратный порядок — запись
+	// выполнялась, пока тикер ещё работал (design §8.3).
 	defer func() {
-		// Одно событие на завершение Run, а не на проход.
-		if ctx.Err() != nil {
-			logPurgeSchedulerStopped(logger)
-		}
+		timers.stop()
+		logPurgeSchedulerStopped(logger)
 	}()
 
 	budget := retryBudget{}
-	backoff := false
-	next := runTrigger{trigger: TriggerStartup}
+	state := runStateIdle
+	event := runEventStartup
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
-		// Таймер снимается до прохода: за время длинного прохода он не должен
-		// сработать и породить повтор предыдущего эпизода. Готовые тик и
-		// сигнал относятся к этому проходу и сворачиваются в него.
+		// Расход бюджета — только при начале ускоренной попытки: отмена до
+		// этого места попытку не расходует (design §8.2).
+		var trigger Trigger
+		var attempt int
+		switch event {
+		case runEventStartup:
+			trigger, attempt = TriggerStartup, 0
+		case runEventTick:
+			trigger, attempt = TriggerTick, 0
+		case runEventWake:
+			trigger, attempt = TriggerWake, 0
+		case runEventRetry:
+			trigger, attempt = TriggerRetry, budget.beginAttempt()
+		}
+
+		// Running (design §8.1): проход синхронный, поэтому отдельного
+		// состояния в переменной нет; таймер снят, готовые тик и сигнал
+		// сворачиваются в этот проход. Сигнал, пришедший уже во время прохода,
+		// проверяется после него: при чистом исходе он даёт дополнительный
+		// проход, при отказе поглощается (см. ниже).
 		timers.stopRetry()
 		drainTicks(timers.tick())
 		drainWake(s.wake)
 
-		result := pass(ctx, next.trigger, next.attempt)
+		result := pass(ctx, trigger, attempt)
 
-		if result.Outcome == OutcomeCancelled || ctx.Err() != nil {
+		// Running + Tick: тик во время прохода не создаёт второй проход.
+		drainTicks(timers.tick())
+
+		if ctx.Err() != nil {
 			return
 		}
 
-		switch {
-		case cleanPass(result):
+		// Running + Wake: дополнительный обычный проход выполняется только
+		// после чистого прохода. При повторяемом отказе сигнал не обходит
+		// backoff: он поглощается, а запланированный Retry или штатный Tick
+		// видит все purging-строки (design §7.4, задача 4.5). Иначе поток
+		// сигналов давал бы неограниченную цепочку Attempt=0 и откладывал Retry.
+		pendingWake := wakeReadyNow(s.wake)
+
+		decision := decideRunTransition(budget, result)
+		if decision.resetBudget {
 			budget.reset()
-			timers.stopRetry()
-			backoff = false
-		case result.Retryable():
-			if budget.canSchedule() {
-				attempt := budget.used + 1
-				delay := retryDelay(attempt)
-				timers.armRetry(delay)
-				// Событие пишется после фактического взведения таймера.
-				logPurgeRetryScheduled(logger, attempt, delay, result)
-				backoff = true
-				break
-			}
-			if !budget.exhausted {
-				budget.exhausted = true
+		}
+		if decision.exhausted {
+			if decision.logExhausted {
 				logPurgeRetryExhausted(logger, budget.used, result)
 			}
-			timers.stopRetry()
-			backoff = false
-		default:
-			// permanent_failure и неизвестный неповторяемый исход: ускоренный
-			// повтор не взводится, событие исчерпания не пишется.
 			budget.exhausted = true
-			timers.stopRetry()
-			backoff = false
+		}
+		if decision.next == runStateStopped {
+			return
+		}
+		state = decision.next
+
+		// Дополнительный проход после сигнала выполняется до взведения повтора
+		// и только для чистого результата: ускоренная попытка не расходуется и
+		// не журналируется дважды, а backoff не обходится.
+		if pendingWake && decision.resetBudget {
+			event = runEventWake
+			continue
+		}
+		if decision.armRetry {
+			timers.armRetry(decision.delay)
+			// Событие пишется после фактического взведения таймера.
+			logPurgeRetryScheduled(logger, decision.attempt, decision.delay, result)
 		}
 
-		event, ok := s.waitRunEvent(ctx, timers, &budget, backoff)
+		next, ok := s.waitRunEvent(ctx, timers, state)
 		if !ok {
 			return
 		}
-		next = event
+		event = next
 	}
 }
 
-// waitRunEvent нормализует одновременно готовые каналы в одно событие. В
-// Backoff сигнал поглощается, тик снимает таймер и даёт обычный проход.
+// waitRunEvent нормализует одновременно готовые каналы в одно событие. Флаги
+// готовности сохраняются между итерациями, поэтому выбранная ветка select не
+// решает приоритет: ctx.Done > retry > tick > wake. В Backoff сигнал
+// поглощается, тик снимает таймер и даёт обычный проход.
 func (s *Service) waitRunEvent(ctx context.Context, timers runTimers,
-	budget *retryBudget, backoff bool,
-) (runTrigger, bool) {
+	state runState,
+) (runEvent, bool) {
 	var retryReady, tickReady, wakeReady bool
 
 	for {
 		if ctx.Err() != nil {
-			return runTrigger{}, false
+			return 0, false
 		}
 
 		retryC, tickC := timers.retry(), timers.tick()
@@ -213,40 +299,34 @@ func (s *Service) waitRunEvent(ctx context.Context, timers runTimers,
 		}
 
 		switch {
-		case retryReady:
-			retryReady = false
-			// Готовые тик и сигнал сворачиваются в этот проход: он прочитает
-			// актуальное состояние purging из PostgreSQL.
+		case retryReady && state == runStateBackoff:
+			// Готовые тик и сигнал сворачиваются в проход повтора.
 			drainTicks(tickC)
 			drainWake(s.wake)
 			timers.stopRetry()
-			if attempt, ok := budget.beginAttempt(); ok {
-				return runTrigger{trigger: TriggerRetry, attempt: attempt}, true
-			}
-			continue
+			return runEventRetry, true
 		case tickReady:
-			tickReady = false
-			// Таймер мог сработать между опросом и обработкой тика: повтор
-			// имеет приоритет, поэтому перепроверяем его один раз.
-			if timeReady(retryC) {
+			// Повтор имеет приоритет, даже если сработал между опросом и тиком.
+			if state == runStateBackoff && timeReady(retryC) {
 				retryReady = true
 				continue
 			}
 			timers.stopRetry()
 			drainTicks(tickC)
 			drainWake(s.wake)
-			return runTrigger{trigger: TriggerTick, attempt: 0}, true
+			return runEventTick, true
 		case wakeReady:
 			wakeReady = false
-			if backoff {
+			if state == runStateBackoff {
+				// Backoff + Wake не ускоряет повтор (design §8.2).
 				continue
 			}
-			return runTrigger{trigger: TriggerWake, attempt: 0}, true
+			return runEventWake, true
 		}
 
 		select {
 		case <-ctx.Done():
-			return runTrigger{}, false
+			return 0, false
 		case <-retryC:
 			retryReady = true
 		case <-tickC:

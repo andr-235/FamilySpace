@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,7 +149,16 @@ func startLoop(t *testing.T, logger *slog.Logger, script func(loopCall) PassResu
 	t.Helper()
 
 	service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
-	timers := newFakeRunTimers(t)
+	return startLoopWith(t, logger, service, newFakeRunTimers(t), script)
+}
+
+// startLoopWith запускает цикл на готовом сервисе: тест может отправить сигнал
+// или изменить состояние до старта, не расширяя production-конструктор.
+func startLoopWith(t *testing.T, logger *slog.Logger, service *Service,
+	timers *fakeRunTimers, script func(loopCall) PassResult,
+) *loopHarness {
+	t.Helper()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &loopHarness{
 		t:       t,
@@ -817,30 +827,709 @@ func TestRunCancellationHasPriority(t *testing.T) {
 	}
 }
 
-func TestRunHasNoParallelPasses(t *testing.T) {
+// TestRunCleanPassWithPendingWakeGivesExtraPass проверяет design §8.2
+// «Running + Wake»: после чистого прохода ожидающий сигнал даёт ровно один
+// дополнительный обычный проход, без параллельного прохода и без Retry.
+func TestRunCleanPassWithPendingWakeGivesExtraPass(t *testing.T) {
 	t.Parallel()
 
 	release := make(chan struct{})
 	h := startLoop(t, nil, func(call loopCall) PassResult {
 		if call.index == 1 {
 			<-release
-			return retryableResult()
 		}
 		return succeedResult()
 	})
 
 	h.nextCall()
 	h.service.signalPurgeNeeded()
-	h.timers.fireTick()
 	close(release)
 
+	if call := h.nextCall(); call.trigger != TriggerWake || call.attempt != 0 {
+		t.Fatalf("после сигнала во время чистого прохода получен %s/%d, ожидался wake/0",
+			call.trigger, call.attempt)
+	}
+	h.expectNoArm()
+	h.expectNoCall()
+	if got := h.maxConcurrent.Load(); got != 1 {
+		t.Fatalf("одновременных проходов %d, ожидался 1", got)
+	}
+}
+
+// TestRunWakeDuringRetryablePassesDoesNotBypassBackoff проверяет задачу 4.5 и
+// design §7.4: сигнал, пришедший во время повторяемого прохода, не создаёт
+// немедленный Attempt=0. Каждый такой сигнал поглощается, повтор взводится в
+// срок, бюджет исчерпывается после третьей попытки ровно один раз, а Wake в
+// Exhausted даёт один обычный проход без пополнения бюджета.
+func TestRunWakeDuringRetryablePassesDoesNotBypassBackoff(t *testing.T) {
+	t.Parallel()
+
+	var logs logBuffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	gate := make(chan struct{})
+	h := startLoop(t, logger, func(loopCall) PassResult {
+		<-gate
+		return retryableResult()
+	})
+
+	// Startup: сигнал во время прохода не даёт дополнительный Attempt=0.
+	h.nextCall()
+	h.service.signalPurgeNeeded()
+	gate <- struct{}{}
+	h.expectNoCall()
+	if delay := h.nextArm(); delay != retryDelayFirst {
+		t.Fatalf("после startup взведён повтор через %s, ожидалось 15s", delay)
+	}
+
+	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
+		h.timers.fireRetry()
+		call := h.nextCall()
+		if call.trigger != TriggerRetry || call.attempt != attempt {
+			t.Fatalf("попытка %d = %s/%d, ожидался retry/%d",
+				attempt, call.trigger, call.attempt, attempt)
+		}
+
+		// Каждый повторяемый проход получает новый Wake.
+		h.service.signalPurgeNeeded()
+		gate <- struct{}{}
+		h.expectNoCall()
+
+		if attempt < maxRetryAttempts {
+			if delay := h.nextArm(); delay != retryDelay(attempt+1) {
+				t.Fatalf("после retry %d задержка %s, ожидалось %s",
+					attempt, delay, retryDelay(attempt+1))
+			}
+		} else {
+			h.expectNoArm()
+		}
+	}
+
+	if got := strings.Count(logs.String(), string(purgeEventRetryExhausted)); got != 1 {
+		t.Fatalf("retry_exhausted = %d, ожидалось 1: %s", got, logs.String())
+	}
+
+	// Exhausted + Wake: не более одного обычного прохода, бюджет не пополняется.
+	h.service.signalPurgeNeeded()
+	if call := h.nextCall(); call.trigger != TriggerWake || call.attempt != 0 {
+		t.Fatalf("Wake в Exhausted дал %s/%d, ожидался wake/0", call.trigger, call.attempt)
+	}
+	gate <- struct{}{}
+	h.expectNoArm()
+	h.expectNoCall()
+	if got := h.passes.Load(); got != 5 {
+		t.Fatalf("проходов за эпизод %d, ожидалось 5 (startup + 3 retry + 1 wake)", got)
+	}
+	if got := strings.Count(logs.String(), string(purgeEventRetryExhausted)); got != 1 {
+		t.Fatalf("после Wake в Exhausted retry_exhausted = %d, ожидалось 1", got)
+	}
+}
+
+// TestRunWakeDuringPermanentFailureWaitsForTick проверяет, что сигнал во время
+// permanent_failure не запускает немедленный Attempt=0: следующий проход —
+// штатный Tick, бюджет не пополняется.
+func TestRunWakeDuringPermanentFailureWaitsForTick(t *testing.T) {
+	t.Parallel()
+
+	gate := make(chan struct{})
+	h := startLoop(t, nil, func(call loopCall) PassResult {
+		if call.index == 1 {
+			<-gate
+			return PassResult{Outcome: OutcomePermanentFailure}
+		}
+		return succeedResult()
+	})
+
+	h.nextCall()
+	h.service.signalPurgeNeeded()
+	gate <- struct{}{}
+	h.expectNoCall()
+	h.expectNoArm()
+
+	h.timers.fireTick()
 	if call := h.nextCall(); call.trigger != TriggerTick || call.attempt != 0 {
-		t.Fatalf("после блокирующего прохода получен %s/%d", call.trigger, call.attempt)
+		t.Fatalf("после permanent_failure получен %s/%d, ожидался tick/0",
+			call.trigger, call.attempt)
+	}
+	h.expectNoCall()
+}
+
+// TestRunWakeFloodDuringBackoffDoesNotRunPasses проверяет отсутствие busy-loop:
+// поток сигналов в Backoff не запускает проход раньше таймера и не вытесняет
+// Retry, а число проходов остаётся ограниченным.
+func TestRunWakeFloodDuringBackoffDoesNotRunPasses(t *testing.T) {
+	t.Parallel()
+
+	gate := make(chan struct{})
+	h := startLoop(t, nil, func(loopCall) PassResult {
+		<-gate
+		return retryableResult()
+	})
+
+	h.nextCall()
+	h.service.signalPurgeNeeded()
+	gate <- struct{}{}
+	h.expectNoCall()
+	if delay := h.nextArm(); delay != retryDelayFirst {
+		t.Fatalf("после startup взведён повтор через %s, ожидалось 15s", delay)
+	}
+
+	for i := 0; i < 100; i++ {
+		h.service.signalPurgeNeeded()
+	}
+	h.expectNoCall()
+
+	h.timers.fireRetry()
+	if call := h.nextCall(); call.trigger != TriggerRetry || call.attempt != 1 {
+		t.Fatalf("после потока сигналов получен %s/%d, ожидался retry/1",
+			call.trigger, call.attempt)
+	}
+	for i := 0; i < 100; i++ {
+		h.service.signalPurgeNeeded()
+	}
+	gate <- struct{}{}
+	h.expectNoCall()
+	if delay := h.nextArm(); delay != retryDelaySecond {
+		t.Fatalf("после retry 1 задержка %s, ожидалось 30s", delay)
+	}
+	if got := h.passes.Load(); got != 2 {
+		t.Fatalf("проходов %d, ожидалось 2: сигналы не создают проходы", got)
+	}
+}
+
+// TestRunAbsorbsTickDuringPass проверяет «Running + Tick»: тик, пришедший во
+// время прохода, поглощается им и не даёт лишний проход; следующий тик
+// обрабатывается штатно.
+func TestRunAbsorbsTickDuringPass(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	h := startLoop(t, nil, func(call loopCall) PassResult {
+		if call.index == 1 {
+			<-release
+		}
+		return succeedResult()
+	})
+
+	h.nextCall()
+	h.timers.fireTick()
+	close(release)
+	h.expectNoCall()
+
+	h.timers.fireTick()
+	if call := h.nextCall(); call.trigger != TriggerTick || call.attempt != 0 {
+		t.Fatalf("следующий тик дал %s/%d, ожидался tick/0", call.trigger, call.attempt)
+	}
+	h.expectNoCall()
+}
+
+// TestRunAbsorbsSignalBeforeStart проверяет «сигнал до старта»: токен,
+// отправленный до входа в цикл, поглощается первым проходом и не даёт второй.
+func TestRunAbsorbsSignalBeforeStart(t *testing.T) {
+	t.Parallel()
+
+	service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+	service.signalPurgeNeeded()
+
+	h := startLoopWith(t, nil, service, newFakeRunTimers(t),
+		func(loopCall) PassResult { return succeedResult() })
+
+	if call := h.nextCall(); call.trigger != TriggerStartup || call.attempt != 0 {
+		t.Fatalf("стартовый проход = %s/%d, ожидался startup/0", call.trigger, call.attempt)
+	}
+	h.expectNoCall()
+	h.expectNoArm()
+}
+
+// TestWaitRunEventPriority проверяет нормализацию одновременно готовых
+// событий: каналы заполнены до вызова, поэтому результат не зависит от
+// случайного порядка веток select (задача 6.1).
+func TestWaitRunEventPriority(t *testing.T) {
+	t.Parallel()
+
+	t.Run("backoff_retry_beats_tick_and_wake", func(t *testing.T) {
+		t.Parallel()
+
+		service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+		timers := newFakeRunTimers(t)
+		timers.armRetry(retryDelayFirst)
+		timers.fireRetry()
+		timers.fireTick()
+		service.signalPurgeNeeded()
+
+		event, ok := service.waitRunEvent(context.Background(), timers, runStateBackoff)
+		if !ok || event != runEventRetry {
+			t.Fatalf("событие = %d/%v, ожидался retry", event, ok)
+		}
+		if timers.isArmed() {
+			t.Fatal("после выбора повтора таймер оставлен взведённым")
+		}
+		if got := len(service.wake); got != 0 {
+			t.Fatalf("после свёртывания в канале %d токенов, ожидалось 0", got)
+		}
+		if got := len(timers.tickC); got != 0 {
+			t.Fatalf("после свёртывания в канале тика %d значений, ожидалось 0", got)
+		}
+	})
+
+	t.Run("idle_tick_beats_wake", func(t *testing.T) {
+		t.Parallel()
+
+		service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+		timers := newFakeRunTimers(t)
+		timers.fireTick()
+		service.signalPurgeNeeded()
+
+		event, ok := service.waitRunEvent(context.Background(), timers, runStateIdle)
+		if !ok || event != runEventTick {
+			t.Fatalf("событие = %d/%v, ожидался tick", event, ok)
+		}
+		if got := len(service.wake); got != 0 {
+			t.Fatalf("после тика в канале %d токенов, ожидалось 0", got)
+		}
+	})
+
+	t.Run("idle_wake", func(t *testing.T) {
+		t.Parallel()
+
+		service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+		timers := newFakeRunTimers(t)
+		service.signalPurgeNeeded()
+
+		event, ok := service.waitRunEvent(context.Background(), timers, runStateIdle)
+		if !ok || event != runEventWake {
+			t.Fatalf("событие = %d/%v, ожидался wake", event, ok)
+		}
+	})
+
+	t.Run("cancelled_has_priority", func(t *testing.T) {
+		t.Parallel()
+
+		service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+		timers := newFakeRunTimers(t)
+		timers.armRetry(retryDelayFirst)
+		timers.fireRetry()
+		timers.fireTick()
+		service.signalPurgeNeeded()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if event, ok := service.waitRunEvent(ctx, timers, runStateBackoff); ok {
+			t.Fatalf("отменённый контекст вернул событие %d", event)
+		}
+	})
+}
+
+// orderCheckHandler проверяет порядок «остановить таймеры, затем записать
+// scheduler_stopped»: обработчик видит состояние таймеров в момент записи.
+type orderCheckHandler struct {
+	inner    slog.Handler
+	onRecord func(slog.Record)
+}
+
+func (h orderCheckHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.inner.Enabled(ctx, level)
+}
+
+func (h orderCheckHandler) Handle(ctx context.Context, record slog.Record) error {
+	h.onRecord(record)
+	return h.inner.Handle(ctx, record)
+}
+
+func (h orderCheckHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	h.inner = h.inner.WithAttrs(attrs)
+	return h
+}
+
+func (h orderCheckHandler) WithGroup(name string) slog.Handler {
+	h.inner = h.inner.WithGroup(name)
+	return h
+}
+
+// TestRunStopsTimersBeforeSchedulerStopped проверяет задачу 6.2: событие
+// остановки пишется после остановки таймера и тикера, ровно один раз.
+func TestRunStopsTimersBeforeSchedulerStopped(t *testing.T) {
+	t.Parallel()
+
+	service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+	timers := newFakeRunTimers(t)
+	var logs logBuffer
+	var orderViolated atomic.Bool
+	logger := slog.New(orderCheckHandler{
+		inner: slog.NewJSONHandler(&logs, nil),
+		onRecord: func(record slog.Record) {
+			isStop := false
+			record.Attrs(func(attr slog.Attr) bool {
+				if attr.Key == "event" && attr.Value.String() == string(purgeEventSchedulerStopped) {
+					isStop = true
+				}
+				return true
+			})
+			if isStop && !timers.isStopped() {
+				orderViolated.Store(true)
+			}
+		},
+	})
+
+	h := startLoopWith(t, logger, service, timers,
+		func(loopCall) PassResult { return succeedResult() })
+	h.nextCall()
+	h.cancel()
+	h.waitDone()
+
+	if orderViolated.Load() {
+		t.Fatal("scheduler_stopped записан до остановки таймера и тикера")
+	}
+	if !timers.isStopped() {
+		t.Fatal("Run не остановил таймер и тикер")
+	}
+	if got := strings.Count(logs.String(), string(purgeEventSchedulerStopped)); got != 1 {
+		t.Fatalf("scheduler_stopped = %d, ожидалось 1: %s", got, logs.String())
+	}
+}
+
+// TestRunCancelledOutcomeStopsWithLiveContext проверяет design §8.3: исход
+// cancelled завершает Run и пишет scheduler_stopped, даже если контекст ещё
+// жив, а сигнал во время такого прохода не даёт дополнительный проход.
+func TestRunCancelledOutcomeStopsWithLiveContext(t *testing.T) {
+	t.Parallel()
+
+	var logs logBuffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	gate := make(chan struct{})
+	h := startLoop(t, logger, func(loopCall) PassResult {
+		<-gate
+		return PassResult{Outcome: OutcomeCancelled}
+	})
+
+	h.nextCall()
+	h.service.signalPurgeNeeded()
+	gate <- struct{}{}
+	h.waitDone()
+	h.expectNoCall()
+	if !h.timers.isStopped() {
+		t.Fatal("Run не остановил таймер и тикер")
+	}
+	if got := strings.Count(logs.String(), string(purgeEventSchedulerStopped)); got != 1 {
+		t.Fatalf("scheduler_stopped = %d, ожидалось 1: %s", got, logs.String())
+	}
+}
+
+// TestRunWakeDuringContextCancellationDoesNotStartPass проверяет приоритет
+// ctx.Done над готовым сигналом: после отмены новый проход не начинается.
+func TestRunWakeDuringContextCancellationDoesNotStartPass(t *testing.T) {
+	t.Parallel()
+
+	gate := make(chan struct{})
+	h := startLoop(t, nil, func(loopCall) PassResult {
+		<-gate
+		return succeedResult()
+	})
+
+	h.nextCall()
+	h.service.signalPurgeNeeded()
+	h.cancel()
+	gate <- struct{}{}
+	h.waitDone()
+	h.expectNoCall()
+	if !h.timers.isStopped() {
+		t.Fatal("Run не остановил таймер и тикер")
+	}
+}
+
+// TestRunMaxOneConcurrentPass проверяет задачу 6.3: одновременно готовые тик и
+// сигнал во время прохода не создают второй параллельный проход; счётчик
+// входов не превышает единицу.
+func TestRunMaxOneConcurrentPass(t *testing.T) {
+	t.Parallel()
+
+	gate := make(chan struct{})
+	h := startLoop(t, nil, func(loopCall) PassResult {
+		<-gate
+		return succeedResult()
+	})
+
+	h.nextCall()
+	h.timers.fireTick()
+	h.service.signalPurgeNeeded()
+	gate <- struct{}{}
+
+	if call := h.nextCall(); call.trigger != TriggerWake || call.attempt != 0 {
+		t.Fatalf("после одновременных событий получен %s/%d, ожидался wake/0",
+			call.trigger, call.attempt)
 	}
 	if got := h.maxConcurrent.Load(); got != 1 {
 		t.Fatalf("одновременных проходов %d, ожидался 1", got)
 	}
+	gate <- struct{}{}
 	h.expectNoCall()
+}
+
+// TestRunGoroutinesReturnToBaseline проверяет задачу 6.3 без goleak: после
+// многократных запусков и остановок Run число горутин возвращается к уровню
+// прогретого процесса. Тест не параллельный, чтобы фон других тестов не влиял
+// на измерение.
+func TestRunGoroutinesReturnToBaseline(t *testing.T) {
+	service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+
+	runOnce := func() {
+		t.Helper()
+		timers := newFakeRunTimers(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{}, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			service.runLoop(ctx, nil, timers,
+				func(context.Context, Trigger, int) PassResult {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					return succeedResult()
+				})
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(harnessWatchdog):
+			cancel()
+			<-done
+			t.Fatal("стартовый проход не выполнен")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(harnessWatchdog):
+			t.Fatal("цикл Run не завершился после отмены")
+		}
+		if !timers.isStopped() {
+			t.Fatal("таймер и тикер не остановлены")
+		}
+	}
+
+	runOnce() // прогрев: измеряется установившееся число горутин
+	baseline := runtime.NumGoroutine()
+	for i := 0; i < 10; i++ {
+		runOnce()
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := runtime.NumGoroutine()
+		if got <= baseline {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("горутин %d, базовый уровень %d: Run оставил лишние горутины", got, baseline)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestRunStartsNoGoroutineOnWake проверяет задачу 6.3: поток сигналов не
+// создаёт горутин; число горутин при работающем цикле не растёт.
+func TestRunStartsNoGoroutineOnWake(t *testing.T) {
+	h := startLoop(t, nil, func(loopCall) PassResult { return succeedResult() })
+
+	h.nextCall()
+	baseline := runtime.NumGoroutine()
+	for i := 0; i < 200; i++ {
+		h.service.signalPurgeNeeded()
+	}
+	for {
+		select {
+		case <-h.calls:
+			continue
+		case <-time.After(200 * time.Millisecond):
+		}
+		break
+	}
+	if got := runtime.NumGoroutine(); got > baseline {
+		t.Fatalf("после потока сигналов горутин %d, базовый уровень %d", got, baseline)
+	}
+	h.cancel()
+	h.waitDone()
+}
+
+// TestRunReadyTickAfterCancelDoesNotStartPass проверяет, что готовый тик не
+// запускает проход после отмены: ctx.Done имеет приоритет над событием.
+func TestRunReadyTickAfterCancelDoesNotStartPass(t *testing.T) {
+	t.Parallel()
+
+	service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+	timers := newFakeRunTimers(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := make(chan Trigger, 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		service.runLoop(ctx, nil, timers,
+			func(_ context.Context, trigger Trigger, _ int) PassResult {
+				calls <- trigger
+				return succeedResult()
+			})
+	}()
+
+	select {
+	case <-calls:
+	case <-time.After(harnessWatchdog):
+		cancel()
+		<-done
+		t.Fatal("стартовый проход не выполнен")
+	}
+
+	timers.fireTick()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(harnessWatchdog):
+		t.Fatal("цикл Run не завершился после отмены")
+	}
+	select {
+	case trigger := <-calls:
+		t.Fatalf("после отмены выполнен проход %s", trigger)
+	default:
+	}
+	if !timers.isStopped() {
+		t.Fatal("после отмены таймер и тикер не остановлены")
+	}
+}
+
+// TestRunRestartOnSameService проверяет задачи 6.2–6.3: многократный
+// последовательный запуск Run на одном сервисе снова выполняет стартовый
+// проход, поглощает оставшийся токен и штатно останавливается; канал сигнала
+// хранит не более одного токена.
+func TestRunRestartOnSameService(t *testing.T) {
+	t.Parallel()
+
+	service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
+	for round := 1; round <= 5; round++ {
+		h := startLoopWith(t, nil, service, newFakeRunTimers(t),
+			func(loopCall) PassResult { return succeedResult() })
+
+		if call := h.nextCall(); call.trigger != TriggerStartup || call.attempt != 0 {
+			t.Fatalf("запуск %d: стартовый проход = %s/%d", round, call.trigger, call.attempt)
+		}
+		// Оставшийся от предыдущего запуска токен поглощается стартовым
+		// проходом и не даёт лишнего прохода.
+		h.expectNoCall()
+
+		h.cancel()
+		h.waitDone()
+		if !h.timers.isStopped() {
+			t.Fatalf("запуск %d: таймер и тикер не остановлены", round)
+		}
+		if round < 5 {
+			service.signalPurgeNeeded()
+			service.signalPurgeNeeded()
+			if got := len(service.wake); got != 1 {
+				t.Fatalf("после двух сигналов в канале %d токенов, ожидался 1", got)
+			}
+		}
+	}
+	if got := len(service.wake); got != 0 {
+		t.Fatalf("после пятого запуска в канале %d токенов, ожидалось 0", got)
+	}
+}
+
+// TestDecideRunTransition проверяет таблицу переходов design §8.1 без каналов и
+// таймеров: каждое состояние имеет однозначное решение по бюджету и повтору.
+func TestDecideRunTransition(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		budget retryBudget
+		result PassResult
+		want   runTransition
+	}{
+		{
+			name:   "no_work",
+			result: PassResult{Outcome: OutcomeNoWork},
+			want:   runTransition{next: runStateIdle, resetBudget: true},
+		},
+		{
+			name:   "succeeded",
+			result: PassResult{Outcome: OutcomeSucceeded, Purged: 1},
+			want:   runTransition{next: runStateIdle, resetBudget: true},
+		},
+		{
+			name:   "succeeded_with_cleanup_failure",
+			result: PassResult{Outcome: OutcomeSucceeded, CleanupFailed: true},
+			want:   runTransition{next: runStateExhausted, exhausted: true},
+		},
+		{
+			name:   "partial_first_attempt",
+			result: PassResult{Outcome: OutcomePartial, Purged: 1},
+			want: runTransition{
+				next: runStateBackoff, armRetry: true, attempt: 1, delay: retryDelayFirst,
+			},
+		},
+		{
+			name:   "retryable_second_attempt",
+			budget: retryBudget{used: 2},
+			result: PassResult{Outcome: OutcomeRetryableFailure},
+			want: runTransition{
+				next: runStateBackoff, armRetry: true, attempt: 3, delay: retryDelayThird,
+			},
+		},
+		{
+			name:   "skipped_lock",
+			result: PassResult{Outcome: OutcomeSkippedPurgeLock},
+			want: runTransition{
+				next: runStateBackoff, armRetry: true, attempt: 1, delay: retryDelayFirst,
+			},
+		},
+		{
+			name:   "timeout",
+			result: PassResult{Outcome: OutcomeTimeout},
+			want: runTransition{
+				next: runStateBackoff, armRetry: true, attempt: 1, delay: retryDelayFirst,
+			},
+		},
+		{
+			name:   "retry_budget_exhausted",
+			budget: retryBudget{used: maxRetryAttempts},
+			result: PassResult{Outcome: OutcomeRetryableFailure},
+			want: runTransition{
+				next: runStateExhausted, exhausted: true, logExhausted: true,
+			},
+		},
+		{
+			name:   "already_exhausted",
+			budget: retryBudget{exhausted: true},
+			result: PassResult{Outcome: OutcomeRetryableFailure},
+			want: runTransition{
+				next: runStateExhausted, exhausted: true,
+			},
+		},
+		{
+			name:   "permanent_failure",
+			result: PassResult{Outcome: OutcomePermanentFailure},
+			want:   runTransition{next: runStateExhausted, exhausted: true},
+		},
+		{
+			name:   "unknown_outcome",
+			result: PassResult{Outcome: ""},
+			want:   runTransition{next: runStateExhausted, exhausted: true},
+		},
+		{
+			name:   "cancelled",
+			result: PassResult{Outcome: OutcomeCancelled},
+			want:   runTransition{next: runStateStopped},
+		},
+	}
+
+	for _, test := range cases {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if got := decideRunTransition(test.budget, test.result); got != test.want {
+				t.Fatalf("переход = %v/%+v, ожидался %v/%+v",
+					got.next, got, test.want.next, test.want)
+			}
+		})
+	}
 }
 
 func TestRunExhaustionEventOnce(t *testing.T) {
