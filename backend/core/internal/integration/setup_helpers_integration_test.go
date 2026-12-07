@@ -190,6 +190,16 @@ func newExportEnvironmentLimited(t *testing.T, options export.Options,
 	wrap func(*storage.Client) export.ObjectStore, attemptLimit int,
 ) *setupEnvironment {
 	t.Helper()
+	return newExportEnvironmentOnSchema(t, newMigratedSchema(t), options, wrap, attemptLimit)
+}
+
+// newExportEnvironmentOnSchema поднимает окружение экспорта на готовой схеме.
+// Отдельная функция нужна фикстуре, которая заранее меняет только собственную
+// временную схему и не должна получать стандартную.
+func newExportEnvironmentOnSchema(t *testing.T, schema migratedSchema, options export.Options,
+	wrap func(*storage.Client) export.ObjectStore, attemptLimit int,
+) *setupEnvironment {
+	t.Helper()
 	if options.ObjectKeyPrefix == "" {
 		options.ObjectKeyPrefix = "exports/fs_it-" + randomSuffix(t) + "/"
 	}
@@ -197,7 +207,7 @@ func newExportEnvironmentLimited(t *testing.T, options export.Options,
 		options.ObjectKeyPrefix += "/"
 	}
 	prefix := options.ObjectKeyPrefix
-	env := newSetupEnvironmentWith(t, newMigratedSchema(t), httpapi.SetupAttemptLimit,
+	env := newSetupEnvironmentWith(t, schema, httpapi.SetupAttemptLimit,
 		&testClock{now: time.Now()}, nil, &exportSetup{
 			options:      options,
 			wrap:         wrap,

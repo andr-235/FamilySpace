@@ -1388,8 +1388,17 @@ func TestRunReadyTickAfterCancelDoesNotStartPass(t *testing.T) {
 	service := NewWithOptions(nil, nil, time.Now, Options{Interval: time.Hour})
 	timers := newFakeRunTimers(t)
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	calls := make(chan Trigger, 4)
 	done := make(chan struct{})
+	// Отмена выполняется после выбора готового тика и до проверки контекста.
+	// Это устраняет гонку между fireTick и cancel и проверяет именно приоритет
+	// ctx.Done над уже выбранным событием: второй stopRetry относится к тику.
+	timers.stopRetryHook = func(call int) {
+		if call == 2 {
+			cancel()
+		}
+	}
 	go func() {
 		defer close(done)
 		service.runLoop(ctx, nil, timers,
@@ -1402,13 +1411,10 @@ func TestRunReadyTickAfterCancelDoesNotStartPass(t *testing.T) {
 	select {
 	case <-calls:
 	case <-time.After(harnessWatchdog):
-		cancel()
-		<-done
 		t.Fatal("стартовый проход не выполнен")
 	}
 
 	timers.fireTick()
-	cancel()
 	select {
 	case <-done:
 	case <-time.After(harnessWatchdog):

@@ -37,17 +37,24 @@ func (s *blockingListStore) ListObjects(ctx context.Context, prefix string) ([]s
 	return s.ObjectStore.ListObjects(ctx, prefix)
 }
 
-// waitAdvisoryKeyReleased ждёт исчезновения ключа из pg_locks. Опрос ограничен
-// дедлайном и опирается на наблюдаемое состояние PostgreSQL.
-func waitAdvisoryKeyReleased(t *testing.T, conn *pgx.Conn, key int64) {
+// waitAdvisoryKeyReleased ждёт исчезновения перечисленных ключей из pg_locks.
+// Опрос ограничен дедлайном и опирается на наблюдаемое состояние PostgreSQL.
+func waitAdvisoryKeyReleased(t *testing.T, conn *pgx.Conn, keys ...int64) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if advisoryKeyCount(t, conn, key) == 0 {
+		free := true
+		for _, key := range keys {
+			if advisoryKeyCount(t, conn, key) != 0 {
+				free = false
+				break
+			}
+		}
+		if free {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("advisory-ключ %d не освобождён", key)
+			t.Fatalf("advisory-ключи %v не освобождены", keys)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
